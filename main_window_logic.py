@@ -110,23 +110,46 @@ def load_dbc_file(window):
     file_name, _ = QFileDialog.getOpenFileName(
         window, "Open DBC File", "", "DBC Files (*.dbc);;All Files (*)", options=options
     )
-    if file_name:
-        try:
-            window.db = cantools.database.load_file(file_name)
+    if not file_name:
+        return
+
+    target = 'bcu' if getattr(window, 'active_tab', 'single') == 'bcu' else 'main'
+    try:
+        db = cantools.database.load_file(file_name)
+        message_data = parse_dbc_to_dict(file_name)
+        uses_adjusted_id = detect_dbc_structure_from_db(db)
+
+        if target == 'bcu':
+            window.db_bcu = db
+            window.db_bcu_filename = os.path.basename(file_name)
+            window.message_data_bcu = message_data
+            window.uses_adjusted_id_bcu = uses_adjusted_id
+        else:
+            window.db_main = db
+            window.db_main_filename = os.path.basename(file_name)
+            window.message_data_main = message_data
+            window.uses_adjusted_id_main = uses_adjusted_id
+
+        if hasattr(window, '_set_active_dbc_context'):
+            window._set_active_dbc_context(target)
+        else:
+            window.db = db
             window.db_filename = os.path.basename(file_name)
-            window.message_data = parse_dbc_to_dict(file_name)
+            window.message_data = message_data
+            window.uses_adjusted_id = uses_adjusted_id
             update_message_list(window)
             update_graph_data_combo(window)
-            detect_dbc_structure(window)
-            if hasattr(window, "refresh_multi_message_list"):
-                window.refresh_multi_message_list()
-            show_message(
-                window, "DBC File Loaded", f"DBC file {file_name} loaded successfully."
-            )
-        except Exception as e:
-            window.db = None
-            show_message(window, "Error", f"Failed to load DBC file.\nError: {e}")
 
+        if hasattr(window, 'refresh_multi_message_list'):
+            window.refresh_multi_message_list()
+
+        show_message(window, 'DBC File Loaded', f'DBC file {file_name} loaded successfully.')
+    except Exception as e:
+        if target == 'bcu':
+            window.db_bcu = None
+        else:
+            window.db_main = None
+        show_message(window, 'Error', f'Failed to load DBC file.\nError: {e}')
 
 def show_message(window, title, message):
     msg_box = QMessageBox()
@@ -196,12 +219,12 @@ def scan_can_bus_bcu(window):
     if window.bus is None:
         show_message(window, "Error", "CAN bus is not connected.")
         return
-    if window.db is None:
+    if getattr(window, 'db_bcu', None) is None:
         show_message(window, "Error", "DBC not loaded.")
         return
 
     try:
-        message = window.db.get_message_by_name("ID17_01_REPORT_EN")
+        message = window.db_bcu.get_message_by_name("ID17_01_REPORT_EN")
         data_dict = {signal.name: 0 for signal in message.signals}
         data_dict["STATUS"] = 1
         data = message.encode(data_dict)
@@ -229,11 +252,11 @@ def finish_scan_bcu(window):
     detected_ids_str = "\n".join(f"ID: {did}" for did in detected_ids)
     show_message(window, "Detected CAN IDs", detected_ids_str)
 
-    if window.bus is None or window.db is None:
+    if window.bus is None or getattr(window, 'db_bcu', None) is None:
         return
 
     try:
-        message = window.db.get_message_by_name("ID17_01_REPORT_EN")
+        message = window.db_bcu.get_message_by_name("ID17_01_REPORT_EN")
         data_dict = {signal.name: 0 for signal in message.signals}
         data_dict["STATUS"] = 0
         data = message.encode(data_dict)
@@ -398,52 +421,50 @@ def send_messages_containing(window, keyword):
 
 
 def send_multi_messages(window):
-    if window.bus is None or window.db is None:
+    db = getattr(window, 'db_main', None)
+    if window.bus is None or db is None:
         return
-    if not hasattr(window, "multi_slots"):
+    if not hasattr(window, 'multi_slots'):
         return
 
     for slot in window.multi_slots:
-        if not slot.get("enabled", False):
+        if not slot.get('enabled', False):
             continue
-        if not slot.get("tx_ready", False):
+        if not slot.get('tx_ready', False):
             continue
 
-        message_name = slot.get("tx_message_name")
+        message_name = slot.get('tx_message_name')
         if not message_name:
             continue
 
-        slot_id = int(slot.get("id", 0)) & 0x1F
-        message = window.db.get_message_by_name(message_name)
+        slot_id = int(slot.get('id', 0)) & 0x1F
+        message = db.get_message_by_name(message_name)
         if not message:
             continue
 
         message_data = {sig.name: 0 for sig in message.signals}
-        message_data.update(slot.get("tx_applied_values") or {})
+        message_data.update(slot.get('tx_applied_values') or {})
         try:
             raw_payload = _build_raw_payload(message, message_data)
             encoded_data = message.encode(raw_payload, scaling=False)
             frame_id = (slot_id << 6) | (message.frame_id & 0x3F)
-            msg = can.Message(
-                arbitration_id=frame_id, data=encoded_data, is_extended_id=False
-            )
+            msg = can.Message(arbitration_id=frame_id, data=encoded_data, is_extended_id=False)
             window.bus.send(msg)
-            if getattr(window, "debug_output", False):
-                hex_payload = " ".join(f"{byte:02X}" for byte in msg.data)
-                print(
-                    f"[TX][MULTI] id={slot_id} {message.name} (0x{frame_id:03X}) :: {hex_payload} | raw={raw_payload}"
-                )
+            if getattr(window, 'debug_output', False):
+                hex_payload = ' '.join(f'{byte:02X}' for byte in msg.data)
+                print(f'[TX][MULTI] id={slot_id} {message.name} (0x{frame_id:03X}) :: {hex_payload} | raw={raw_payload}')
         except (ValueError, KeyError, cantools.database.errors.EncodeError) as e:
-            print(f"[TX][MULTI] Failed to send {message_name}: {e}")
-
+            if getattr(window, 'debug_output', False):
+                print(f'[TX][MULTI] Failed to send {message_name}: {e}')
 
 def send_common_message_to_ids(window, message_name: str, signal_values: dict, target_ids):
-    if window.bus is None or window.db is None:
+    db = getattr(window, 'db_main', None)
+    if window.bus is None or db is None:
         return
     if not message_name:
         return
 
-    message = window.db.get_message_by_name(message_name)
+    message = db.get_message_by_name(message_name)
     if not message:
         return
 
@@ -454,7 +475,8 @@ def send_common_message_to_ids(window, message_name: str, signal_values: dict, t
         raw_payload = _build_raw_payload(message, message_data)
         encoded_data = message.encode(raw_payload, scaling=False)
     except (ValueError, KeyError, cantools.database.errors.EncodeError) as e:
-        print(f"[TX][COMMON] Failed to encode {message_name}: {e}")
+        if getattr(window, 'debug_output', False):
+            print(f'[TX][COMMON] Failed to encode {message_name}: {e}')
         return
 
     for target_id in target_ids:
@@ -463,14 +485,12 @@ def send_common_message_to_ids(window, message_name: str, signal_values: dict, t
         msg = can.Message(arbitration_id=frame_id, data=encoded_data, is_extended_id=False)
         try:
             window.bus.send(msg)
-            if getattr(window, "debug_output", False):
-                hex_payload = " ".join(f"{byte:02X}" for byte in msg.data)
-                print(
-                    f"[TX][COMMON] id={slot_id} {message.name} (0x{frame_id:03X}) :: {hex_payload} | raw={raw_payload}"
-                )
+            if getattr(window, 'debug_output', False):
+                hex_payload = ' '.join(f'{byte:02X}' for byte in msg.data)
+                print(f'[TX][COMMON] id={slot_id} {message.name} (0x{frame_id:03X}) :: {hex_payload} | raw={raw_payload}')
         except Exception as e:
-            print(f"[TX][COMMON] Failed to send id={slot_id} {message_name}: {e}")
-
+            if getattr(window, 'debug_output', False):
+                print(f'[TX][COMMON] Failed to send id={slot_id} {message_name}: {e}')
 
 def update_data_display(window):
     user_id = int(window.id_input.text()) & 0x1F
@@ -719,69 +739,58 @@ def mouseMoved(window, evt):
 
 def handle_received_message(window, msg):
 
-    if getattr(window, "pause_can_updates", False):
+    if getattr(window, 'pause_can_updates', False):
         return
 
-    if window.db is None:
-        print("[handle_received_message] DBC not loaded.")
+    active_tab = getattr(window, 'active_tab', 'single')
+    if active_tab == 'bcu':
+        db = getattr(window, 'db_bcu', None)
+        uses_adjusted_id = bool(getattr(window, 'uses_adjusted_id_bcu', False))
+    else:
+        db = getattr(window, 'db_main', None)
+        uses_adjusted_id = bool(getattr(window, 'uses_adjusted_id_main', False))
+
+    if db is None:
+        return
+
+    can_id = msg.arbitration_id
+    frame_id = can_id & 0x3F if uses_adjusted_id else can_id
+
+    try:
+        message = db.get_message_by_frame_id(frame_id)
+    except KeyError:
         return
 
     try:
-        # DBC 구조에 따라 frame_id를 결정
-        can_id = msg.arbitration_id
-        frame_id = can_id & 0x3F if window.uses_adjusted_id else can_id
-        try:
-            message = window.db.get_message_by_frame_id(frame_id)
+        decoded_data = db.decode_message(frame_id, msg.data, decode_choices=False)
+    except Exception:
+        return
 
-        except KeyError:
-            print(
-                f"[handle_received_message] No DBC message for frame ID: {hex(frame_id)}"
-            )
-            return
-
-        try:
-            decoded_data = window.db.decode_message(
-                frame_id, msg.data, decode_choices=False
-            )
-
-        except Exception as e:
-            print(
-                f"[handle_received_message] Decode Error: ID: {hex(frame_id)}, len: {len(msg.data)}, error: {e}"
-            )
-            return
-
-        message_name = message.name
-        upper_5_bits_id = (can_id >> 6) & 0x1F
-        user_id = None
-        try:
-            user_id = int(window.id_input.text()) & 0x1F
-        except Exception:
-            user_id = None
-
-        full_message_name = message.name
-
-        if hasattr(window, "multi_graph_on_rx"):
+    if active_tab == 'multi':
+        if hasattr(window, 'multi_graph_on_rx'):
             window.multi_graph_on_rx(can_id, decoded_data)
+        return
 
-        if user_id is None:
-            return
+    user_id = None
+    try:
+        user_id = int(window.id_input.text()) & 0x1F
+    except Exception:
+        user_id = None
 
-        if upper_5_bits_id == user_id:
-            if full_message_name not in window.message_data_dicts[user_id]:
-                window.message_data_dicts[user_id][full_message_name] = {}
+    if user_id is None:
+        return
 
-            window.message_data_dicts[user_id][full_message_name].update(decoded_data)
-            update_data_fields(window, full_message_name, decoded_data)
-            update_graph(window)
-            # print(full_message_name)
-        else:
-            print(
-                f"[handle_received_message] ID mismatch: message from node {upper_5_bits_id}, expected {user_id}"
-            )
+    upper_5_bits_id = (can_id >> 6) & 0x1F
+    if upper_5_bits_id != user_id:
+        return
 
-    except Exception as e:
-        print(f"[handle_received_message] Exception: {e}")
+    full_message_name = message.name
+    if full_message_name not in window.message_data_dicts[user_id]:
+        window.message_data_dicts[user_id][full_message_name] = {}
 
+    window.message_data_dicts[user_id][full_message_name].update(decoded_data)
+    update_data_fields(window, full_message_name, decoded_data)
+    update_graph(window)
 
 def select_message(main_window, item):
     main_window.current_message_name = item.text()
@@ -820,13 +829,16 @@ def toggle_debug_output(main_window, state):
     main_window.debug_output = state == Qt.Checked
 
 
-def detect_dbc_structure(window):
-    """DBC 메시지 이름을 분석해 ID00_만 있는지 확인하여 uses_adjusted_id 설정"""
-    all_message_names = [msg.name for msg in window.db.messages]
+def detect_dbc_structure_from_db(db):
+    """Analyze message names to decide adjusted-ID mode (ID00_ only => adjusted)."""
+    if db is None:
+        return False
+    all_message_names = [msg.name for msg in db.messages]
     has_multiple_ids = any(
-        name.startswith("ID") and not name.startswith("ID00_")
-        for name in all_message_names
+        name.startswith("ID") and not name.startswith("ID00_") for name in all_message_names
     )
-    window.uses_adjusted_id = not has_multiple_ids
-    # print(f"[DBC] Adjusted ID mode: {window.uses_adjusted_id}")
-    # print("detect_dbc_structure : ", has_multiple_ids, window.uses_adjusted_id)
+    return not has_multiple_ids
+
+
+def detect_dbc_structure(window):
+    window.uses_adjusted_id = detect_dbc_structure_from_db(getattr(window, 'db', None))

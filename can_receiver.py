@@ -60,6 +60,18 @@ class CANReceiver(QThread):
             size = self.message_queue.qsize()
             return size
 
+    def flush(self) -> int:
+        """Flush only the app-internal RX queue (does not affect the CAN driver)."""
+        flushed = 0
+        with self.queue_lock:
+            while True:
+                try:
+                    self.message_queue.get_nowait()
+                    flushed += 1
+                except Empty:
+                    break
+        return flushed
+
     def stop(self):
         self.running = False
         self.wait()
