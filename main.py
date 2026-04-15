@@ -1,15 +1,35 @@
 # main.py
+import os
 import sys
+from pathlib import Path
+
+import psutil
 from PyQt5.QtWidgets import QApplication
+
 from main_window import MainWindow
 import main_window_logic as logic
 
-import psutil
-import os
-import sys
+
+def _prepare_runtime_environment():
+    app_dir = Path(__file__).resolve().parent
+    app_dir_str = str(app_dir)
+
+    if hasattr(os, "add_dll_directory"):
+        try:
+            os.add_dll_directory(app_dir_str)
+        except OSError:
+            pass
+
+    current_path = os.environ.get("PATH", "")
+    path_entries = current_path.split(os.pathsep) if current_path else []
+    if app_dir_str not in path_entries:
+        os.environ["PATH"] = (
+            app_dir_str if not current_path else app_dir_str + os.pathsep + current_path
+        )
 
 
 if __name__ == "__main__":
+    _prepare_runtime_environment()
     app = QApplication(sys.argv)
     window = MainWindow()
     # 현재 프로세스 객체 가져오기

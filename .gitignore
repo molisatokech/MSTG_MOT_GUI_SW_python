@@ -17,6 +17,7 @@ dist/
 
 # Logs & runtime artifacts
 *.log
+nuitka-crash-report*.xml
 
 # IDE / editor
 .vscode/

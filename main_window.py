@@ -6,6 +6,7 @@ import main_window_logic as logic
 import pyqtgraph as pg
 import time
 from collections import deque
+from app_version import get_display_version
 from PyQt5.QtWidgets import QMainWindow, QFileDialog, QMessageBox, QLabel
 from PyQt5.QtWidgets import QLineEdit, QPushButton, QVBoxLayout, QHBoxLayout
 from PyQt5.QtWidgets import QGridLayout, QScrollArea, QComboBox, QCheckBox
@@ -22,10 +23,33 @@ from PyQt5.QtGui import QIcon
 from custom_viewbox import ZoomableViewBox
 
 
+def get_application_resource_dir():
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return sys._MEIPASS
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.db = None
+        self.db_filename = ""
+
+        # Separate DBC contexts (policy: Single/Multi use main, BCU uses bcu).
+        self.db_main = None
+        self.db_main_filename = ""
+        self.message_data_main = {}
+        self.uses_adjusted_id_main = False
+
+        self.db_bcu = None
+        self.db_bcu_filename = ""
+        self.message_data_bcu = {}
+        self.uses_adjusted_id_bcu = False
+
+        self._single_like_state = {
+            "main": {"current_message_name": None, "graph1": "None", "graph2": "None"},
+            "bcu": {"current_message_name": None, "graph1": "None", "graph2": "None"},
+        }
         self.message_data = {}
         self.bus = None
         self.graph_data = {}
@@ -79,12 +103,9 @@ class MainWindow(QMainWindow):
             checkbox.blockSignals(False)
 
     def initUI(self):
-        if getattr(sys, "frozen", False):
-            application_path = sys._MEIPASS
-        else:
-            application_path = os.path.dirname(__file__)
+        application_path = get_application_resource_dir()
 
-        self.setWindowTitle("MSTG Drive module control SW Rev 1.36")
+        self.setWindowTitle(f"MSTG Drive module control SW Rev {get_display_version()}")
         icon_path = os.path.join(application_path, "HL.ico")
         self.setWindowIcon(QIcon(icon_path))
 
@@ -137,7 +158,68 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(self.tabs)
 
+    def _single_like_context_key_for_tab(self, tab_name: str) -> str:
+        return "bcu" if tab_name == "bcu" else "main"
+
+    def _save_single_like_state(self, context_key: str):
+        if context_key not in getattr(self, "_single_like_state", {}):
+            return
+        self._single_like_state[context_key]["current_message_name"] = getattr(
+            self, "current_message_name", None
+        )
+        if hasattr(self, "graph_data_combo"):
+            self._single_like_state[context_key]["graph1"] = self.graph_data_combo.currentText()
+        if hasattr(self, "graph_data_combo2"):
+            self._single_like_state[context_key]["graph2"] = self.graph_data_combo2.currentText()
+
+    def _apply_single_like_state(self, context_key: str):
+        state = (getattr(self, "_single_like_state", {}) or {}).get(context_key) or {}
+
+        if hasattr(self, "graph_data_combo") and state.get("graph1"):
+            self.graph_data_combo.setCurrentText(state.get("graph1"))
+        if hasattr(self, "graph_data_combo2") and state.get("graph2"):
+            self.graph_data_combo2.setCurrentText(state.get("graph2"))
+
+        name = state.get("current_message_name")
+        if name and isinstance(getattr(self, "message_data", None), dict) and name in self.message_data:
+            self.current_message_name = name
+            if hasattr(self, "message_list"):
+                matches = self.message_list.findItems(name, Qt.MatchExactly)
+                if matches:
+                    self.message_list.setCurrentItem(matches[0])
+        else:
+            self.current_message_name = None
+
+    def _set_active_dbc_context(self, context_key: str):
+        if context_key == "bcu":
+            self.db = getattr(self, "db_bcu", None)
+            self.db_filename = getattr(self, "db_bcu_filename", "") or ""
+            self.message_data = getattr(self, "message_data_bcu", {}) or {}
+            self.uses_adjusted_id = bool(getattr(self, "uses_adjusted_id_bcu", False))
+        else:
+            self.db = getattr(self, "db_main", None)
+            self.db_filename = getattr(self, "db_main_filename", "") or ""
+            self.message_data = getattr(self, "message_data_main", {}) or {}
+            self.uses_adjusted_id = bool(getattr(self, "uses_adjusted_id_main", False))
+
+        if hasattr(self, "message_list"):
+            logic.update_message_list(self)
+        if hasattr(self, "graph_data_combo") and hasattr(self, "graph_data_combo2"):
+            logic.update_graph_data_combo(self)
+
+        if hasattr(self, "data_layout"):
+            while self.data_layout.count():
+                child = self.data_layout.takeAt(0)
+                widget = child.widget()
+                if widget is not None:
+                    widget.deleteLater()
+
+        self._apply_single_like_state(context_key)
+
     def on_tab_changed(self, index: int):
+        prev_tab = getattr(self, "active_tab", "single")
+        self._save_single_like_state(self._single_like_context_key_for_tab(prev_tab))
+
         label = self.tabs.tabText(index).lower()
         if "multi" in label:
             self.active_tab = "multi"
@@ -149,6 +231,20 @@ class MainWindow(QMainWindow):
         self.single_graph_active = self.active_tab in ("single", "bcu")
         self.multi_graph_active = self.active_tab == "multi"
 
+        # Policy: stop periodic multi sending when Multi tab becomes inactive.
+        if prev_tab == "multi" and self.active_tab != "multi":
+            if hasattr(self, "multi_start_button") and self.multi_start_button.isChecked():
+                self.multi_start_button.blockSignals(True)
+                self.multi_start_button.setChecked(False)
+                self.multi_start_button.blockSignals(False)
+            if hasattr(self, "multi_send_timer"):
+                self.multi_send_timer.stop()
+            if hasattr(self, "multi_start_button"):
+                self.multi_start_button.setText("Start")
+
+        # Switch active DBC context (Single/Multi => main, BCU => bcu).
+        self._set_active_dbc_context(self._single_like_context_key_for_tab(self.active_tab))
+
         if self.active_tab in ("single", "bcu"):
             self._move_single_like_panel_to_active_tab()
             self._apply_single_like_mode_ui()
@@ -157,6 +253,12 @@ class MainWindow(QMainWindow):
             logic.update_graph(self)
         if self.multi_graph_active:
             self.refresh_multi_graphs()
+
+        # Policy: flush app internal RX queue on tab switch.
+        try:
+            self.can_receiver.flush()
+        except Exception:
+            pass
 
     def _move_single_like_panel_to_active_tab(self):
         if not hasattr(self, "single_like_panel"):
@@ -480,9 +582,9 @@ class MainWindow(QMainWindow):
             "signal_fields": {},
         }
 
-        if self.db is not None and slot.get("tx_message_name"):
+        if self.db_main is not None and slot.get("tx_message_name"):
             self._multi_rebuild_slot_tx_ui(slot_index)
-        if self.db is not None and slot.get("graph_message_name") and slot.get("graph_signal"):
+        if self.db_main is not None and slot.get("graph_message_name") and slot.get("graph_signal"):
             graph_item_combo.setCurrentText(
                 f"{slot.get('graph_message_name')}.{slot.get('graph_signal')}"
             )
@@ -614,9 +716,9 @@ class MainWindow(QMainWindow):
         if "." not in text:
             return
         msg_name, sig_name = text.split(".", 1)
-        if msg_name not in self._multi_message_name_set or self.db is None:
+        if msg_name not in self._multi_message_name_set or self.db_main is None:
             return
-        message = self.db.get_message_by_name(msg_name)
+        message = self.db_main.get_message_by_name(msg_name)
         if not message or sig_name not in [s.name for s in message.signals]:
             return
 
@@ -639,10 +741,10 @@ class MainWindow(QMainWindow):
         ui["signal_fields"] = {}
 
         name = slot.get("tx_message_name")
-        if self.db is None or not name:
+        if self.db_main is None or not name:
             return
 
-        message = self.db.get_message_by_name(name)
+        message = self.db_main.get_message_by_name(name)
         if not message:
             return
 
@@ -739,28 +841,36 @@ class MainWindow(QMainWindow):
         name = (message_name or "").strip()
 
         while self.multi_common_signals_form.rowCount():
-            self.multi_common_signals_form.removeRow(0)
+            row = self.multi_common_signals_form.takeRow(0)
+            if row is None:
+                continue
+            for item in (row.labelItem, row.fieldItem):
+                if item is None:
+                    continue
+                widget = item.widget()
+                if widget is not None:
+                    widget.deleteLater()
         self._multi_common_signal_fields = {}
 
-        if self.db is None or not name:
+        if self.db_main is None or not name:
             self.multi_common_message_name = None
             return
         if name not in self._multi_message_name_set:
             return
 
         self.multi_common_message_name = name
-        message = self.db.get_message_by_name(name)
+        message = self.db_main.get_message_by_name(name)
         if not message:
             return
 
         for sig in message.signals:
             value = self._multi_common_values.get(sig.name, 0)
-            field = QLineEdit(str(value))
+            field = QLineEdit(str(value), self.multi_common_signals_container)
             self.multi_common_signals_form.addRow(sig.name, field)
             self._multi_common_signal_fields[sig.name] = field
 
     def _multi_common_send(self):
-        if self.bus is None or self.db is None:
+        if self.bus is None or self.db_main is None:
             return
         message_name = getattr(self, "multi_common_message_name", None)
         if not message_name:
@@ -841,7 +951,7 @@ class MainWindow(QMainWindow):
         common_message = common.get("message_name")
         if hasattr(self, "multi_common_message_combo"):
             self.multi_common_message_combo.setCurrentText(common_message or "")
-        if common_message and self.db is not None:
+        if common_message and self.db_main is not None:
             self._multi_common_set_message(common_message)
         else:
             self.multi_common_message_name = common_message or None
@@ -874,7 +984,7 @@ class MainWindow(QMainWindow):
         self.multi_slots = slots[:8]
         self._rebuild_multi_cards()
 
-        if self.db is not None:
+        if self.db_main is not None:
             for i, slot in enumerate(self.multi_slots):
                 if slot.get("graph_message_name") and slot.get("graph_signal"):
                     self._multi_set_slot_graph_item(
@@ -918,13 +1028,13 @@ class MainWindow(QMainWindow):
     def refresh_multi_message_list(self):
         self._multi_message_names = []
         self._multi_message_name_set = set()
-        if self.db is not None:
-            self._multi_message_names = [m.name for m in self.db.messages]
+        if self.db_main is not None:
+            self._multi_message_names = [m.name for m in self.db_main.messages]
             self._multi_message_name_set = set(self._multi_message_names)
 
         graph_items = []
-        if self.db is not None:
-            for msg in self.db.messages:
+        if self.db_main is not None:
+            for msg in self.db_main.messages:
                 for sig in msg.signals:
                     graph_items.append(f"{msg.name}.{sig.name}")
         self._multi_graph_items = graph_items
@@ -995,7 +1105,7 @@ class MainWindow(QMainWindow):
         ui["msg_label"].setText(f"Message: {name}")
         ui["sig_combo"].blockSignals(True)
         ui["sig_combo"].clear()
-        message = self.db.get_message_by_name(name)
+        message = self.db_main.get_message_by_name(name)
         if message:
             for sig in message.signals:
                 ui["sig_combo"].addItem(sig.name)
@@ -1015,10 +1125,10 @@ class MainWindow(QMainWindow):
         while self.multi_editor_form_layout.rowCount():
             self.multi_editor_form_layout.removeRow(0)
 
-        if self.db is None or not name:
+        if self.db_main is None or not name:
             return
 
-        message = self.db.get_message_by_name(name)
+        message = self.db_main.get_message_by_name(name)
         if not message:
             return
 
