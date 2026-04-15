@@ -427,6 +427,23 @@ def send_multi_messages(window):
     if not hasattr(window, 'multi_slots'):
         return
 
+    # Send common message periodically when configured.
+    common_name = getattr(window, "multi_common_message_name", None)
+    if common_name:
+        try:
+            if hasattr(window, "_collect_common_signal_values"):
+                common_values = window._collect_common_signal_values()
+            else:
+                common_values = dict(getattr(window, "_multi_common_values", {}) or {})
+        except ValueError:
+            common_values = {}
+
+        target_ids = sorted(
+            {int(s.get("id", 0)) & 0x1F for s in window.multi_slots if s.get("enabled", False)}
+        )
+        if target_ids:
+            send_common_message_to_ids(window, common_name, common_values, target_ids)
+
     for slot in window.multi_slots:
         if not slot.get('enabled', False):
             continue

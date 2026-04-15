@@ -23,6 +23,12 @@ from PyQt5.QtGui import QIcon
 from custom_viewbox import ZoomableViewBox
 
 
+def get_application_resource_dir():
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return sys._MEIPASS
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -97,10 +103,7 @@ class MainWindow(QMainWindow):
             checkbox.blockSignals(False)
 
     def initUI(self):
-        if getattr(sys, "frozen", False):
-            application_path = sys._MEIPASS
-        else:
-            application_path = os.path.dirname(__file__)
+        application_path = get_application_resource_dir()
 
         self.setWindowTitle(f"MSTG Drive module control SW Rev {get_display_version()}")
         icon_path = os.path.join(application_path, "HL.ico")
