@@ -15,11 +15,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 import canopen
 import pyqtgraph as pg
-from PyQt5.QtCore import QObject, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QFontDatabase
 from PyQt5.QtWidgets import (
     QCheckBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
-    QSpinBox, QSplitter, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QSizePolicy, QSpinBox, QSplitter, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from canopen_cia402 import (
@@ -117,9 +118,10 @@ class CanopenPanel(QWidget):
         cl.addWidget(browse)
         cl.addWidget(QLabel("Max |rpm|:"))
         self.max_rpm_spin = QSpinBox()
-        self.max_rpm_spin.setRange(10, 6000)
+        # GUI-side guard only; the drive's own limits (VelMaxLimit, 607F) apply.
+        self.max_rpm_spin.setRange(10, 30000)
         self.max_rpm_spin.setSingleStep(100)
-        self.max_rpm_spin.setValue(1000)
+        self.max_rpm_spin.setValue(6000)
         self.max_rpm_spin.valueChanged.connect(self._on_max_rpm_changed)
         cl.addWidget(self.max_rpm_spin)
         self.identity_button = QPushButton("Read Identity")
@@ -171,8 +173,11 @@ class CanopenPanel(QWidget):
         self.target_spin = QDoubleSpinBox()
         self.target_spin.setDecimals(1)
         self.target_spin.setSingleStep(50)
-        self.target_spin.setRange(-1000, 1000)
+        self.target_spin.setRange(-self.max_rpm_spin.value(), self.max_rpm_spin.value())
         self.target_spin.setKeyboardTracking(False)
+        self.target_spin.setToolTip("Enter applies the target")
+        # Enter in the number box applies at once (same as the Apply button).
+        self.target_spin.installEventFilter(self)
         dl.addWidget(self.target_spin, 1, 1)
         self.apply_button = QPushButton("Apply")
         self.apply_button.clicked.connect(lambda: self.set_target(self.target_spin.value()))
@@ -188,6 +193,7 @@ class CanopenPanel(QWidget):
 
         status = QGroupBox("Status")
         sf = QFormLayout(status)
+        fixed_font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
         self.status_labels = {}
         for key, text in (("nmt", "NMT"), ("state", "CiA 402 state"),
                           ("statusword", "Statusword 6041"), ("mode", "Mode display 6061"),
@@ -196,6 +202,11 @@ class CanopenPanel(QWidget):
                           ("sync", "SYNC"), ("pdo", "TPDO count")):
             label = QLabel("-")
             label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            # Fixed-pitch digits and a width that ignores the text, so the
+            # layout does not shift as values update every 50 ms.
+            label.setFont(fixed_font)
+            label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            label.setMinimumWidth(180)
             sf.addRow(text + ":", label)
             self.status_labels[key] = label
         ll.addWidget(status)
@@ -387,6 +398,14 @@ class CanopenPanel(QWidget):
         except Exception as exc:
             QMessageBox.warning(self, "CANopen", str(exc))
 
+    def eventFilter(self, obj, event):
+        if (obj is self.target_spin and event.type() == QEvent.KeyPress
+                and event.key() in (Qt.Key_Return, Qt.Key_Enter)):
+            self.target_spin.interpretText()
+            self.set_target(self.target_spin.value())
+            return True
+        return super().eventFilter(obj, event)
+
     def _on_target_changed(self, value):
         if self.live_check.isChecked():
             self.set_target(value)
@@ -522,14 +541,14 @@ class CanopenPanel(QWidget):
         lab["statusword"].setText("-" if sw is None else "0x%04X" % sw)
         lab["mode"].setText("-" if snap["modeDisplay"] is None else str(snap["modeDisplay"]))
         actual = snap["velocityRpm"]
-        lab["actual"].setText("-" if actual is None else "%.1f rpm" % actual)
-        lab["target"].setText("%.1f rpm" % drive.target_rpm)
+        lab["actual"].setText("-" if actual is None else "%+8.1f rpm" % actual)
+        lab["target"].setText("%+8.1f rpm" % drive.target_rpm)
         lab["error"].setText("-" if snap["errorCode"] is None else "0x%04X" % snap["errorCode"])
         reg = snap["errorRegister"]
         lab["register"].setText("-" if reg is None else "0x%02X" % reg)
-        lab["register"].setStyleSheet("color: red; font-weight: bold" if reg else "")
+        lab["register"].setStyleSheet("color: red" if reg else "")
         sync = drive.sync_stats()
-        lab["sync"].setText("off" if sync is None else "%d sent, gap %s–%s ms%s" % (
+        lab["sync"].setText("off" if sync is None else "%7d sent, gap %5s–%5s ms%s" % (
             sync["sent"], sync["minGapMs"], sync["maxGapMs"],
             ("  ERROR " + sync["error"]) if sync["error"] else ""))
         lab["pdo"].setText(", ".join("0x%03X:%d" % kv for kv in sorted(snap["pdoCounts"].items())))
