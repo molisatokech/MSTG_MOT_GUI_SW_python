@@ -5,7 +5,7 @@
 CAN 장치와 연결하여 DBC 기반 메시지 송수신, 실시간 데이터 모니터링, 그래프 표시, 멀티 노드 제어, 부트로더/애플리케이션 업데이트를 수행할 수 있습니다.
 
 주 사용 대상은 다음과 같습니다.
-- Kvaser 또는 PCAN CAN 인터페이스를 사용하는 개발/시험 환경
+- Kvaser, PCAN 또는 CANable V2.0 Pro CAN 인터페이스를 사용하는 개발/시험 환경
 - DBC 파일을 기반으로 CAN 메시지를 확인하거나 직접 송신해야 하는 환경
 - HEX 파일을 이용해 드라이브 모듈을 업데이트해야 하는 환경
 
@@ -48,10 +48,12 @@ CAN 장치와 연결하여 DBC 기반 메시지 송수신, 실시간 데이터 �
 권장 환경은 다음과 같습니다.
 - OS: Windows 10/11
 - Python: 3.14 계열에서 현재 동작 확인
-- CAN 인터페이스: Kvaser 또는 PCAN
+- CAN 인터페이스: Kvaser, PCAN 또는 CANable V2.0 Pro
 - 필수 드라이버:
   - Kvaser 사용 시 `canlib32.dll`을 제공하는 Kvaser 드라이버
   - PCAN 사용 시 `PCANBasic.dll`을 제공하는 Peak-System 드라이버
+  - CANable SLCAN 사용 시 Windows 가상 COM 포트 드라이버
+  - CANable candleLight 사용 시 WinUSB 또는 libusbK 드라이버
 
 참고:
 - EXE에는 `PCANBasic.dll`, `canlib32.dll`를 포함하도록 빌드했지만, 실제 장치 동작에는 해당 벤더 드라이버/런타임이 시스템에 정상 설치되어 있는 것이 안전합니다.
@@ -63,6 +65,8 @@ CAN 장치와 연결하여 DBC 기반 메시지 송수신, 실시간 데이터 �
 - `PyQt5_sip`
 - `pyqtgraph`
 - `python-can`
+- `pyserial` (CANable SLCAN)
+- `gs-usb`, `pyusb` (CANable candleLight)
 - `cantools`
 - `intelhex`
 - `psutil`
@@ -83,12 +87,21 @@ python main.py
 ```
 
 실행 후 기본 사용 순서는 다음과 같습니다.
-1. 상단에서 CAN Device와 Baudrate를 선택합니다.
+1. 상단에서 CAN Device, Channel과 Baudrate를 선택합니다.
 2. `Connect` 버튼으로 장치에 연결합니다.
 3. `Load DBC File`로 필요한 DBC를 불러옵니다.
 4. Single / Multi / BCU 탭 중 필요한 작업 모드를 선택합니다.
 5. 메시지 목록에서 메시지를 선택하고 시그널 값을 수정하거나 실시간 수신 데이터를 확인합니다.
 6. 필요 시 그래프 항목을 선택하여 신호 변화를 시각화합니다.
+
+### CANable V2.0 Pro 연결
+
+- 출고 상태의 SLCAN 펌웨어는 `CANable V2 Pro (SLCAN)`을 선택합니다.
+- 연결된 장비는 자동으로 탐지되며, 필요하면 `Detect CANable` 버튼을 누릅니다.
+- 자동 탐지가 되지 않으면 장치 관리자에 표시되는 `COM` 포트를 Channel에 직접 입력합니다.
+- 기본 CAN 통신 속도와 SLCAN Serial Baud는 모두 1 Mbps입니다.
+- candleLight 펌웨어를 설치한 장비는 `CANable V2 Pro (candleLight)`을 선택하고 첫 번째 장비의 Channel을 `0`으로 설정합니다.
+- 이 프로그램의 메시지는 Classic CAN 2.0 형식이며 CAN-FD 모드는 사용하지 않습니다.
 
 ## 탭별 동작 설명
 ### Single 탭
@@ -162,14 +175,14 @@ powershell -ExecutionPolicy Bypass -File .\build_nuitka_onefile.ps1 *> .\nuitka_
 - Nuitka `--standalone --onefile`
 - `HL.ico` 아이콘 포함
 - PyQt5 Qt 플러그인 포함
-- `can.interfaces.pcan`, `can.interfaces.kvaser` 포함
+- `can.interfaces.pcan`, `can.interfaces.kvaser`, `can.interfaces.slcan`, `can.interfaces.gs_usb` 포함
 - `psutil` 포함
 - `PCANBasic.dll`, `canlib32.dll` 포함
 - 불필요한 PySide6 / scipy / matplotlib / PIL 계열 제외
 
 ## 배포 시 참고 사항
 - onefile EXE는 최초 실행 시 내부 압축 해제 과정 때문에 실행 시작이 다소 느릴 수 있습니다.
-- PCAN/Kvaser 장치 사용 여부에 따라 벤더 드라이버 설치 상태를 확인해야 합니다.
+- PCAN/Kvaser/CANable 장치 사용 방식에 따라 해당 드라이버 설치 상태를 확인해야 합니다.
 - 사내 보안 정책에 따라 EXE 배포 전 코드 서명이나 백신 예외 등록이 필요할 수 있습니다.
 
 ## Git 작업 메모

@@ -19,6 +19,8 @@ import time
 import os
 import pyqtgraph as pg
 
+from can_adapter import build_bus_kwargs, default_channel
+
 
 def parse_dbc_to_dict(dbc_file):
     db = cantools.database.load_file(dbc_file)
@@ -39,7 +41,7 @@ def parse_dbc_to_dict(dbc_file):
 
 
 def connect_device(window):
-    device_type = window.device_combo.currentText()
+    device_type = window.device_combo.currentData() or window.device_combo.currentText()
     selected_bitrate = int(window.bitrate_combo.currentText())
     if (
         window.pos_checkbox.isChecked()
@@ -51,21 +53,26 @@ def connect_device(window):
         window.torq_checkbox.setChecked(False)
 
     try:
-        if device_type == "kvaser":
-            window.bus = can.interface.Bus(
-                bustype="kvaser", channel=0, bitrate=selected_bitrate
-            )
-        elif device_type == "pcan":
-            window.bus = can.interface.Bus(
-                bustype="pcan", channel="PCAN_USBBUS1", bitrate=selected_bitrate
-            )
-        window.can_receiver.start()
+        if window.bus is not None:
+            disconnect_device(window)
+
+        channel = window.channel_input.text().strip() or default_channel(str(device_type))
+        slcan_baudrate = int(window.slcan_baudrate_combo.currentText())
+        kwargs = build_bus_kwargs(
+            interface=str(device_type),
+            channel=channel,
+            bitrate=selected_bitrate,
+            slcan_baudrate=slcan_baudrate,
+        )
+        window.bus = can.Bus(**kwargs)
+        if not window.can_receiver.isRunning():
+            window.can_receiver.start()
         show_message(
             window,
             "Connected",
-            f"Connected to {device_type} at {selected_bitrate} bps.",
+            f"Connected to {device_type} channel {channel} at {selected_bitrate} bps.",
         )
-    except can.CanError as e:
+    except (can.CanError, OSError, ValueError) as e:
         window.bus = None  # 연결 실패 시 bus를 None으로 설정
         show_message(
             window,

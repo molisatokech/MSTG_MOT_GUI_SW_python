@@ -4,4 +4,4 @@ psutil==7.2.1
 PyQt5==5.15.11
 PyQt5_sip==12.15.0
 pyqtgraph==0.13.7
-python_can==4.4.2
+python-can[serial,gs-usb]==4.4.2

@@ -21,6 +21,7 @@ from main_window_logic import handle_received_message
 from bootloader_update import ProgressThread, StateMachine
 from PyQt5.QtGui import QIcon
 from custom_viewbox import ZoomableViewBox
+from can_adapter import CAN_DEVICE_OPTIONS, default_channel, detect_canable_slcan_channels
 
 
 def get_application_resource_dir():
@@ -299,15 +300,35 @@ class MainWindow(QMainWindow):
         top_layout = QHBoxLayout()
 
         self.device_combo = QComboBox()
-        self.device_combo.addItems(["kvaser", "pcan"])
+        for label, interface in CAN_DEVICE_OPTIONS:
+            self.device_combo.addItem(label, interface)
         top_layout.addWidget(QLabel("CAN Device:"))
         top_layout.addWidget(self.device_combo)
+
+        self.channel_label = QLabel("Channel:")
+        self.channel_input = QLineEdit("0")
+        self.channel_input.setMinimumWidth(95)
+        top_layout.addWidget(self.channel_label)
+        top_layout.addWidget(self.channel_input)
 
         self.bitrate_combo = QComboBox()
         self.bitrate_combo.addItems(["125000", "250000", "500000", "1000000"])
         self.bitrate_combo.setCurrentText("1000000")
         top_layout.addWidget(QLabel("Baudrate:"))
         top_layout.addWidget(self.bitrate_combo)
+
+        self.slcan_baudrate_label = QLabel("Serial Baud:")
+        self.slcan_baudrate_combo = QComboBox()
+        self.slcan_baudrate_combo.addItems(
+            ["115200", "460800", "921600", "1000000", "2000000"]
+        )
+        self.slcan_baudrate_combo.setCurrentText("1000000")
+        top_layout.addWidget(self.slcan_baudrate_label)
+        top_layout.addWidget(self.slcan_baudrate_combo)
+
+        self.detect_canable_button = QPushButton("Detect CANable")
+        self.detect_canable_button.clicked.connect(self._detect_canable)
+        top_layout.addWidget(self.detect_canable_button)
 
         self.connect_button = QPushButton("Connect")
         self.connect_button.clicked.connect(lambda: logic.connect_device(self))
@@ -317,7 +338,46 @@ class MainWindow(QMainWindow):
         self.disconnect_button.clicked.connect(lambda: logic.disconnect_device(self))
         top_layout.addWidget(self.disconnect_button)
 
+        self.device_combo.currentIndexChanged.connect(self._on_can_device_changed)
+        self._on_can_device_changed()
+
         layout.addLayout(top_layout)
+
+    def _selected_can_interface(self):
+        return self.device_combo.currentData() or self.device_combo.currentText()
+
+    def _on_can_device_changed(self):
+        interface = str(self._selected_can_interface())
+        is_slcan = interface == "slcan"
+
+        self.slcan_baudrate_label.setVisible(is_slcan)
+        self.slcan_baudrate_combo.setVisible(is_slcan)
+        self.detect_canable_button.setVisible(is_slcan)
+
+        self.channel_input.setText(default_channel(interface))
+        if is_slcan:
+            self.channel_input.setPlaceholderText("COM port, e.g. COM6")
+            self._detect_canable(show_result=False)
+        elif interface == "gs_usb":
+            self.channel_input.setPlaceholderText("USB device index, e.g. 0")
+        else:
+            self.channel_input.setPlaceholderText("CAN interface channel")
+
+    def _detect_canable(self, checked=False, show_result=True):
+        del checked
+        channels = detect_canable_slcan_channels()
+        if channels:
+            self.channel_input.setText(channels[0])
+            self.channel_input.setToolTip("Detected CANable ports: " + ", ".join(channels))
+            return channels[0]
+        self.channel_input.setToolTip("")
+        if show_result:
+            QMessageBox.warning(
+                self,
+                "CANable Detection",
+                "No CANable SLCAN serial port was detected.",
+            )
+        return None
 
     def setup_multi_panel(self, layout):
         top = QHBoxLayout()
