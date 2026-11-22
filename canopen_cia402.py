@@ -1,0 +1,631 @@
+"""CANopen CiA 402 (Profile Velocity) master for the MSTG drive, GUI-agnostic.
+
+The sequence is the board-proven one from the firmware repository
+(Tools/CANopen/examples/python_canopen_cia402/common.py):
+
+* 1 Mbit/s CAN, device node 1 by default, master heartbeat as node 127
+* PRE-OP: SDO disable, mode 3 (profile velocity), target 0, PDO COB-ID check
+* SYNC at the device's active 0x1006 period, RPDO1 (controlword, mode,
+  target velocity) sent atomically just before each SYNC
+* NMT OPERATIONAL only once 0x1001 is clear and confirmed by heartbeat
+* teardown: zero speed, SWITCH ON DISABLED, NMT STOPPED confirmed, then the
+  periodic producers are withdrawn
+
+Unlike the example client this one does not open its own CAN port.  It is
+attached to a python-can bus the GUI already owns; the GUI's single receive
+thread feeds every frame to ``network.notify`` (see can_receiver.py), so
+there is never a second reader on the SLCAN port.
+"""
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import math
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+import canopen
+from canopen.profiles.p402 import BaseNode402, State402
+from canopen.sdo.exceptions import SdoCommunicationError
+
+MASTER_NODE_ID = 127
+MASTER_HEARTBEAT_S = 0.100
+PROFILE_VELOCITY = 3
+VELOCITY_UNITS_PER_RPM = 10.0
+NMT_OPERATIONAL = 0x05
+NMT_PRE_OPERATIONAL = 0x7F
+NMT_STOPPED = 0x04
+NMT_NAMES = {0x00: "BOOTUP", 0x04: "STOPPED", 0x05: "OPERATIONAL",
+             0x7F: "PRE-OPERATIONAL"}
+
+
+def statusword_state(value: int) -> str:
+    """Decode the CiA 402 state while ignoring legitimate option bits."""
+    for state, (mask, expected) in State402.SW_MASK.items():
+        if value & mask == expected:
+            return state
+    return "UNKNOWN"
+
+
+def heartbeat_config(consumer: int, producer_ms: int, device_node: int):
+    """Decode 1016:1/1017.  Returns (master node, master period s, device
+    heartbeat timeout s); a zero consumer or producer disables that side."""
+    timeout_ms = consumer & 0xFFFF
+    master_node = (consumer >> 16) & 0xFF
+    if consumer >> 24 or not 0 <= producer_ms <= 65535:
+        raise ValueError("invalid heartbeat configuration")
+    if timeout_ms == 0 or master_node == 0:
+        master = (None, None)
+    else:
+        if master_node == device_node or not 1 <= master_node <= 127:
+            raise ValueError("invalid master heartbeat node")
+        # Produce at half the consumer timeout, never slower than 100 ms.
+        master = (master_node, min(MASTER_HEARTBEAT_S, timeout_ms / 2000.0))
+    device_timeout = (None if producer_ms == 0
+                      else max(1.0, producer_ms * 3 / 1000.0))
+    return master[0], master[1], device_timeout
+
+
+@contextlib.contextmanager
+def high_resolution_timer():
+    """1 ms Windows timer resolution for the 10 ms SYNC thread (no-op elsewhere)."""
+    if not hasattr(ctypes, "WinDLL"):
+        yield False
+        return
+    winmm = ctypes.WinDLL("winmm")
+    granted = winmm.timeBeginPeriod(1) == 0
+    try:
+        yield granted
+    finally:
+        if granted:
+            winmm.timeEndPeriod(1)
+
+
+def serialise_bus_writes(bus) -> None:
+    """Serialise bus.send across the GUI, SYNC and heartbeat threads.
+
+    pyserial on Windows has one OVERLAPPED write structure per port; the SYNC
+    thread also needs the instant it really owns the port.  Idempotent.
+    """
+    if getattr(bus, "_mstg_send_serialised", False):
+        return
+    lock = threading.Lock()
+    original_send = bus.send
+
+    def locked_send(message, timeout=None):
+        with lock:
+            if message.arbitration_id == 0x080 and len(message.data) == 0:
+                bus._mstg_last_sync_send_started = time.perf_counter()
+            return original_send(message, timeout)
+
+    bus.send = locked_send
+    bus._mstg_send_serialised = True
+
+
+class NonBunchingSyncProducer:
+    """SYNC on a deadline without replaying missed periods (see common.py)."""
+
+    def __init__(self, network: canopen.Network, period_s: float,
+                 before_sync: Callable[[], None] | None = None):
+        self.network = network
+        self.period_s = period_s
+        self.before_sync = before_sync
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self.sent = 0
+        self.min_gap_s: float | None = None
+        self.max_gap_s: float | None = None
+        self._last_sent: float | None = None
+        self.error: str | None = None
+
+    def start(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="canopen-sync",
+                                            daemon=True)
+            self._thread.start()
+
+    def _run(self) -> None:
+        next_sync = time.perf_counter()
+        lead_s = min(0.003, self.period_s / 2.0)
+        try:
+            while not self._stop.is_set():
+                remaining = next_sync - lead_s - time.perf_counter()
+                if remaining > 0:
+                    self._stop.wait(remaining)
+                    continue
+                if self.before_sync is not None:
+                    self.before_sync()
+                while not self._stop.is_set():
+                    remaining = next_sync - time.perf_counter()
+                    if remaining <= 0:
+                        break
+                    self._stop.wait(remaining)
+                if self._stop.is_set():
+                    break
+                call_started = time.perf_counter()
+                self.network.send_message(0x080, b"")
+                started = getattr(self.network.bus, "_mstg_last_sync_send_started",
+                                  call_started)
+                with self._lock:
+                    if self._last_sent is not None:
+                        gap = started - self._last_sent
+                        self.min_gap_s = gap if self.min_gap_s is None else min(self.min_gap_s, gap)
+                        self.max_gap_s = gap if self.max_gap_s is None else max(self.max_gap_s, gap)
+                    self._last_sent = started
+                    self.sent += 1
+                next_sync = started + self.period_s
+        except Exception as exc:
+            with self._lock:
+                self.error = repr(exc)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "sent": self.sent,
+                "minGapMs": None if self.min_gap_s is None else round(self.min_gap_s * 1e3, 2),
+                "maxGapMs": None if self.max_gap_s is None else round(self.max_gap_s * 1e3, 2),
+                "error": self.error,
+            }
+
+
+class WireMonitor:
+    """Heartbeat, EMCY and TPDO observations (thread-safe)."""
+
+    def __init__(self, network: canopen.Network, node: BaseNode402):
+        self.started = time.monotonic()
+        self.lock = threading.Lock()
+        self.network = network
+        self.heartbeat_state: int | None = None
+        self.last_heartbeat_s: float | None = None
+        self.statusword: int | None = None
+        self.mode_display: int | None = None
+        self.velocity_units: int | None = None
+        self.velocity_sample_count = 0
+        self.error_code: int | None = None
+        self.error_register: int | None = None
+        self.emcy: list[dict[str, Any]] = []
+        self.pdo_counts: dict[int, int] = {}
+        self._subscriptions: list[tuple[int, Callable]] = []
+        self._subscribe(0x700 + node.id, self._heartbeat)
+        self._subscribe(0x080 + node.id, self._emcy)
+        for number in range(1, 5):
+            cob_id = node.tpdo[number].cob_id
+            self.pdo_counts[cob_id] = 0
+            self._subscribe(cob_id, self._tpdo)
+
+    def _subscribe(self, can_id: int, callback: Callable) -> None:
+        self.network.subscribe(can_id, callback)
+        self._subscriptions.append((can_id, callback))
+
+    def close(self) -> None:
+        for can_id, callback in self._subscriptions:
+            with contextlib.suppress(Exception):
+                self.network.unsubscribe(can_id, callback)
+        self._subscriptions.clear()
+
+    def _heartbeat(self, _can_id, data, _timestamp) -> None:
+        with self.lock:
+            self.heartbeat_state = data[0] & 0x7F
+            self.last_heartbeat_s = time.monotonic()
+
+    def _emcy(self, _can_id, data, _timestamp) -> None:
+        if len(data) < 4:
+            return
+        with self.lock:
+            self.emcy.append({
+                "t": round(time.monotonic() - self.started, 3),
+                "code": int.from_bytes(data[0:2], "little"),
+                "register": data[2],
+                "errorBit": data[3],
+                "raw": bytes(data).hex(),
+            })
+
+    def _tpdo(self, can_id, data, _timestamp) -> None:
+        with self.lock:
+            self.pdo_counts[can_id] = self.pdo_counts.get(can_id, 0) + 1
+            if len(data) == 5:
+                self.error_code = int.from_bytes(data[2:4], "little")
+                self.error_register = data[4]
+                return
+            if len(data) != 7:
+                return
+            self.statusword = int.from_bytes(data[0:2], "little")
+            self.mode_display = int.from_bytes(data[2:3], "little", signed=True)
+            self.velocity_units = int.from_bytes(data[3:7], "little", signed=True)
+            self.velocity_sample_count += 1
+
+    def velocity_rpm(self) -> float | None:
+        with self.lock:
+            if self.velocity_units is None:
+                return None
+            return self.velocity_units / VELOCITY_UNITS_PER_RPM
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            age = (None if self.last_heartbeat_s is None
+                   else time.monotonic() - self.last_heartbeat_s)
+            return {
+                "heartbeat": self.heartbeat_state,
+                "heartbeatAgeS": age,
+                "statusword": self.statusword,
+                "state": (statusword_state(self.statusword)
+                          if self.statusword is not None else None),
+                "modeDisplay": self.mode_display,
+                "velocityRpm": (self.velocity_units / VELOCITY_UNITS_PER_RPM
+                                if self.velocity_units is not None else None),
+                "velocitySamples": self.velocity_sample_count,
+                "errorCode": self.error_code,
+                "errorRegister": self.error_register,
+                "pdoCounts": dict(self.pdo_counts),
+                "emcyCount": len(self.emcy),
+            }
+
+    def emcy_since(self, start: int) -> list[dict[str, Any]]:
+        with self.lock:
+            return list(self.emcy[start:])
+
+
+class Cia402Drive:
+    """One CiA 402 profile-velocity axis on a bus the caller owns.
+
+    All methods block (SDO round trips, state waits); call them from a worker
+    thread, never from the GUI thread.
+    """
+
+    def __init__(self, bus, node_id: int, eds: str | Path,
+                 sdo_timeout_s: float = 1.0, max_rpm: float = 1000.0):
+        eds = Path(eds)
+        if not eds.is_file():
+            raise FileNotFoundError(eds)
+        if not 1 <= node_id <= 127:
+            raise ValueError("node id must be 1..127")
+        serialise_bus_writes(bus)
+        self.network = canopen.Network(bus)
+        self.node = BaseNode402(node_id, str(eds))
+        self.network.add_node(self.node)
+        self.node.sdo.RESPONSE_TIMEOUT = sdo_timeout_s
+        self.max_rpm = float(max_rpm)
+        self.monitor: WireMonitor | None = None
+        self.sync_producer: NonBunchingSyncProducer | None = None
+        self.master_heartbeat = None
+        self.master_node_id: int | None = MASTER_NODE_ID
+        self.master_heartbeat_s: float | None = MASTER_HEARTBEAT_S
+        self.device_heartbeat_timeout_s: float | None = 1.0
+        self.sync_period_s = 0.010
+        self.target_rpm = 0.0
+        self.communication_started = False
+        self._rpdo_started = False
+        self._pdo_setup_done = False
+        self._timer = None
+        self._lock = threading.RLock()
+
+    # ---- SDO -------------------------------------------------------------
+    def _variable(self, index: int, subindex: int = 0):
+        entry = self.node.sdo[index]
+        try:
+            return entry[subindex]
+        except TypeError:
+            if subindex != 0:
+                raise
+            return entry
+
+    def read_raw(self, index: int, subindex: int = 0):
+        variable = self._variable(index, subindex)
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                data = bytes(self.node.sdo.upload(index, subindex))
+                return variable.od.decode_raw(data), data
+            except SdoCommunicationError as exc:
+                last_error = exc
+                time.sleep(0.1)
+        raise last_error
+
+    def read_int(self, index: int, subindex: int = 0) -> int:
+        return int(self.read_raw(index, subindex)[0])
+
+    def write_raw(self, index: int, subindex: int, value: Any) -> None:
+        """Single-shot write (command objects must never be repeated)."""
+        self._variable(index, subindex).raw = value
+
+    def describe(self, index: int, subindex: int = 0) -> dict[str, Any]:
+        od = self._variable(index, subindex).od
+        return {"name": od.name, "dataType": od.data_type,
+                "access": od.access_type, "unit": getattr(od, "unit", ""),
+                "default": od.default}
+
+    def parse_value(self, index: int, subindex: int, text: str):
+        """Text from the GUI to the object's raw type (0x.. hex accepted)."""
+        od = self._variable(index, subindex).od
+        text = text.strip()
+        if od.data_type in canopen.objectdictionary.INTEGER_TYPES:
+            return int(text, 0)
+        if od.data_type in canopen.objectdictionary.FLOAT_TYPES:
+            value = float(text)
+            if not math.isfinite(value):
+                raise ValueError("value must be finite")
+            return value
+        if od.data_type == canopen.objectdictionary.VISIBLE_STRING:
+            return text
+        if od.data_type == canopen.objectdictionary.OCTET_STRING:
+            return bytes.fromhex(text)
+        raise ValueError("unsupported data type 0x%X" % od.data_type)
+
+    # ---- NMT -------------------------------------------------------------
+    def nmt(self, state: str) -> None:
+        """Raw NMT command; refused while this master drives the axis."""
+        if self.communication_started and state != "PRE-OPERATIONAL":
+            raise RuntimeError("stop communication first")
+        if state == "RESET":
+            self.node.nmt.send_command(0x81)
+        elif state == "RESET COMMUNICATION":
+            self.node.nmt.send_command(0x82)
+        else:
+            self.node.nmt.state = state
+
+    def identity(self) -> dict[str, Any]:
+        """Identity objects.  A node in NMT STOPPED does not serve SDO, so an
+        idle master first moves it to PRE-OPERATIONAL (never enables the drive)."""
+        if not self.communication_started:
+            self.node.nmt.state = "PRE-OPERATIONAL"
+            time.sleep(0.1)
+        result = {}
+        for key, (index, sub) in {
+                "deviceType": (0x1000, 0), "vendorId": (0x1018, 1),
+                "productCode": (0x1018, 2), "revision": (0x1018, 3),
+                "serial": (0x1018, 4)}.items():
+            with contextlib.suppress(Exception):
+                result[key] = self.read_int(index, sub)
+        with contextlib.suppress(Exception):
+            result["softwareVersion"] = str(self.read_raw(0x100A)[0])
+        with contextlib.suppress(Exception):
+            sw = self.read_int(0x6041)
+            result["statusword"] = sw
+            result["state"] = statusword_state(sw)
+        with contextlib.suppress(Exception):
+            result["errorRegister"] = self.read_int(0x1001)
+        return result
+
+    # ---- communication ----------------------------------------------------
+    @staticmethod
+    def wait_for(predicate: Callable[[], bool], timeout_s: float,
+                 period_s: float = 0.01) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(period_s)
+        return False
+
+    def _sdo_state(self) -> str:
+        return statusword_state(self.read_int(0x6041))
+
+    def _transmit_rpdo_before_sync(self) -> None:
+        if self._rpdo_started:
+            self.node.rpdo[1].transmit()
+
+    def start_communication(self, recover_fault: bool = False) -> dict[str, Any]:
+        """PRE-OP configuration, heartbeat + SYNC, then NMT OPERATIONAL.
+
+        The shaft stays disabled.  A latched FAULT is refused unless
+        ``recover_fault`` (an explicit Fault Reset by the user).
+        """
+        with self._lock:
+            if self.communication_started:
+                return self.monitor.snapshot()
+            node, network = self.node, self.network
+            node.nmt.state = "PRE-OPERATIONAL"
+            time.sleep(0.2)
+            if not self._pdo_setup_done:
+                # Reads the PDO maps by SDO and subscribes the TPDOs; doing it
+                # again would stack duplicate callbacks.
+                node.setup_402_state_machine()
+                self._pdo_setup_done = True
+            if (node.rpdo[1].cob_id, node.tpdo[1].cob_id) != (0x200 + node.id, 0x180 + node.id):
+                raise RuntimeError("EDS/device PDO COB-ID mismatch: RPDO1=0x%03X TPDO1=0x%03X"
+                                   % (node.rpdo[1].cob_id, node.tpdo[1].cob_id))
+            if self.monitor is None:
+                self.monitor = WireMonitor(network, node)
+            # Clear any stale enabling command by SDO while still PRE-OP.
+            node.sdo[0x6040].raw = 0
+            if not self.wait_for(lambda: self._sdo_state() in ("SWITCH ON DISABLED", "FAULT"), 2.0):
+                raise TimeoutError("drive did not disable in PRE-OP")
+            node.sdo[0x6060].raw = PROFILE_VELOCITY
+            node.sdo[0x60FF].raw = 0
+            self.target_rpm = 0.0
+            node.rpdo[1]["Controlword"].raw = 0
+            node.rpdo[1]["Modes of operation"].raw = PROFILE_VELOCITY
+            node.rpdo[1]["Target velocity"].raw = 0
+            self.sync_period_s = self.read_int(0x1006) / 1e6
+            if not 0.010 <= self.sync_period_s <= 1.0:
+                raise ValueError("unsupported active SYNC period %.4f s" % self.sync_period_s)
+            (self.master_node_id, self.master_heartbeat_s,
+             self.device_heartbeat_timeout_s) = heartbeat_config(
+                self.read_int(0x1016, 1), self.read_int(0x1017), node.id)
+            if self.device_heartbeat_timeout_s is None:
+                raise ValueError("device heartbeat (0x1017) is disabled; NMT state cannot be confirmed")
+
+            self._timer = high_resolution_timer()
+            self._timer.__enter__()
+            self._rpdo_started = True
+            self._start_master_heartbeat()
+            self.sync_producer = NonBunchingSyncProducer(
+                network, self.sync_period_s, self._transmit_rpdo_before_sync)
+            self.sync_producer.start()
+            self.communication_started = True
+            try:
+                deadline = time.monotonic() + 2.0
+                state = self._sdo_state()
+                while state == "FAULT REACTION ACTIVE" and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    state = self._sdo_state()
+                if state == "FAULT":
+                    if not recover_fault:
+                        raise RuntimeError("drive is in FAULT: use Fault Reset")
+                    self._fault_reset_sdo()
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline:
+                    if self.read_int(0x1001) == 0:
+                        node.nmt.state = "OPERATIONAL"
+                        if self.wait_for(lambda: self.monitor.heartbeat_state == NMT_OPERATIONAL,
+                                         self.device_heartbeat_timeout_s):
+                            return self.monitor.snapshot()
+                    time.sleep(0.1)
+                raise TimeoutError("node did not reach NMT OPERATIONAL with 0x1001 clear")
+            except BaseException:
+                self.stop_communication()
+                raise
+
+    def _start_master_heartbeat(self) -> None:
+        if self.master_heartbeat is None and self.master_node_id is not None:
+            self.master_heartbeat = self.network.send_periodic(
+                0x700 + self.master_node_id, [NMT_OPERATIONAL], self.master_heartbeat_s)
+
+    def _stop_master_heartbeat(self) -> None:
+        if self.master_heartbeat is not None:
+            with contextlib.suppress(Exception):
+                self.master_heartbeat.stop()
+            self.master_heartbeat = None
+
+    def _operational(self) -> bool:
+        return (self.communication_started and self.monitor is not None
+                and self.monitor.heartbeat_state == NMT_OPERATIONAL)
+
+    def _require_operational(self) -> None:
+        if not self._operational():
+            raise RuntimeError("start communication first (NMT OPERATIONAL)")
+
+    def _request_state(self, state: str) -> str:
+        self.node.state = state
+        return self.node.state
+
+    # ---- drive commands ---------------------------------------------------
+    def servo_on(self) -> str:
+        with self._lock:
+            self._require_operational()
+            self.set_velocity_rpm(0.0)
+            for state in ("READY TO SWITCH ON", "SWITCHED ON", "OPERATION ENABLED"):
+                reached = self._request_state(state)
+                if reached != state:
+                    raise RuntimeError("state %s requested, %s reached" % (state, reached))
+            return reached
+
+    def set_velocity_rpm(self, rpm: float) -> float:
+        """Target velocity through RPDO1 (committed at the next SYNC)."""
+        if not math.isfinite(rpm) or abs(rpm) > self.max_rpm:
+            raise ValueError("|target| must be <= %.0f rpm" % self.max_rpm)
+        self._require_operational()
+        self.node.rpdo[1]["Target velocity"].raw = int(round(rpm * VELOCITY_UNITS_PER_RPM))
+        self.target_rpm = float(rpm)
+        return self.target_rpm
+
+    def wait_speed(self, target_rpm: float, tolerance_rpm: float, timeout_s: float) -> bool:
+        return self.wait_for(
+            lambda: (self.monitor.velocity_rpm() is not None
+                     and abs(self.monitor.velocity_rpm() - target_rpm) <= tolerance_rpm),
+            timeout_s, 0.02)
+
+    def servo_off(self) -> str:
+        """Ramp to zero, then SWITCH ON DISABLED."""
+        with self._lock:
+            self._require_operational()
+            self.set_velocity_rpm(0.0)
+            self.wait_speed(0.0, 20.0, 10.0)
+            if self.node.state == "FAULT":
+                return "FAULT"
+            return self._request_state("SWITCH ON DISABLED")
+
+    def quick_stop(self) -> str:
+        with self._lock:
+            self._require_operational()
+            self.node.controlword = 0x0002
+            self.wait_for(lambda: self.node.state in ("SWITCH ON DISABLED", "FAULT"), 5.0)
+            self.target_rpm = 0.0
+            self.node.rpdo[1]["Target velocity"].raw = 0
+            return self.node.state
+
+    def _fault_reset_sdo(self) -> str:
+        self.node.sdo[0x6040].raw = 0x0080
+        time.sleep(0.1)
+        self.node.sdo[0x6040].raw = 0x0000
+        self.wait_for(lambda: self._sdo_state() == "SWITCH ON DISABLED"
+                      and self.read_int(0x1001) == 0, 3.0, 0.05)
+        return self._sdo_state()
+
+    def fault_reset(self) -> str:
+        """Single-shot fault reset edge (RPDO in OP, SDO otherwise)."""
+        with self._lock:
+            if self._operational():
+                self.node.rpdo[1]["Target velocity"].raw = 0
+                self.target_rpm = 0.0
+                self.node.rpdo[1]["Controlword"].raw = 0x0080
+                time.sleep(0.1)
+                self.node.rpdo[1]["Controlword"].raw = 0x0000
+                self.wait_for(lambda: self.node.state != "FAULT", 2.0)
+                return self.node.state
+            return self._fault_reset_sdo()
+
+    def stop_communication(self) -> dict[str, Any]:
+        """Zero speed, disable, NMT STOPPED, then withdraw SYNC/heartbeat."""
+        with self._lock:
+            result: dict[str, Any] = {}
+            node = self.node
+            try:
+                if self._rpdo_started and self._operational():
+                    self.set_velocity_rpm(0.0)
+                    result["stopped"] = self.wait_speed(0.0, 20.0, 5.0)
+                    if node.state != "FAULT":
+                        result["state"] = self._request_state("SWITCH ON DISABLED")
+                    else:
+                        result["state"] = "FAULT"
+                else:
+                    node.sdo[0x60FF].raw = 0
+                    node.sdo[0x6040].raw = 0
+                    time.sleep(0.2)
+                    result["state"] = self._sdo_state()
+            except Exception as exc:
+                result["driveError"] = str(exc)
+            self._rpdo_started = False
+            try:
+                node.nmt.state = "STOPPED"
+                if self.monitor is not None and self.device_heartbeat_timeout_s:
+                    result["nmtStopped"] = self.wait_for(
+                        lambda: self.monitor.heartbeat_state == NMT_STOPPED,
+                        self.device_heartbeat_timeout_s)
+            except Exception as exc:
+                result["nmtError"] = str(exc)
+            if self.sync_producer is not None:
+                self.sync_producer.stop()
+                result["sync"] = self.sync_producer.stats()
+                self.sync_producer = None
+            self._stop_master_heartbeat()
+            if self._timer is not None:
+                with contextlib.suppress(Exception):
+                    self._timer.__exit__(None, None, None)
+                self._timer = None
+            self.communication_started = False
+            self.target_rpm = 0.0
+            return result
+
+    def close(self) -> dict[str, Any]:
+        """Safe stop if needed, then detach from the bus (the bus stays open)."""
+        result = self.stop_communication() if self.communication_started else {}
+        if self.monitor is not None:
+            self.monitor.close()
+        with contextlib.suppress(Exception):
+            self.node.pdo.stop()
+        # canopen.Network.disconnect() would shut the GUI's bus down: only
+        # drop the reference here.
+        self.network.bus = None
+        return result
+
+    def sync_stats(self) -> dict[str, Any] | None:
+        return self.sync_producer.stats() if self.sync_producer else None

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 
@@ -41,6 +42,15 @@ def build_bus_kwargs(
         "bitrate": bitrate,
     }
     return kwargs
+
+
+def serial_port_placeholder() -> str:
+    """Example SLCAN channel for this OS (Windows COM port, macOS/Linux tty)."""
+    if sys.platform == "win32":
+        return "COM port, e.g. COM6"
+    if sys.platform == "darwin":
+        return "serial port, e.g. /dev/cu.usbmodem…"
+    return "serial port, e.g. /dev/ttyACM0"
 
 
 def default_channel(interface: str) -> str:

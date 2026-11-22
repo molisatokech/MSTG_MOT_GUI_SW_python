@@ -67,6 +67,8 @@ def connect_device(window):
         window.bus = can.Bus(**kwargs)
         if not window.can_receiver.isRunning():
             window.can_receiver.start()
+        if hasattr(window, "canopen_panel"):
+            window.canopen_panel.on_bus_changed()
         show_message(
             window,
             "Connected",
@@ -97,6 +99,10 @@ def disconnect_device(window):
 
     window.disconnecting = True
     try:
+        # CANopen first: zero speed, disable and NMT STOPPED need the bus and
+        # the receive thread still running.
+        if hasattr(window, "canopen_panel"):
+            window.canopen_panel.shutdown()
         window.can_receiver.stop()
         if window.bus:
             window.bus.shutdown()
@@ -110,6 +116,8 @@ def disconnect_device(window):
         )
     finally:
         window.disconnecting = False
+        if hasattr(window, "canopen_panel"):
+            window.canopen_panel.on_bus_changed()
 
 
 def load_dbc_file(window):
@@ -767,6 +775,8 @@ def handle_received_message(window, msg):
         return
 
     active_tab = getattr(window, 'active_tab', 'single')
+    if active_tab == 'canopen':
+        return  # the CANopen tab reads its own frames through canopen_network
     if active_tab == 'bcu':
         db = getattr(window, 'db_bcu', None)
         uses_adjusted_id = bool(getattr(window, 'uses_adjusted_id_bcu', False))

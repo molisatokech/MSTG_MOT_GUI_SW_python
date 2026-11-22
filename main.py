@@ -28,19 +28,21 @@ def _prepare_runtime_environment():
         )
 
 
+def _raise_process_priority():
+    """Windows: realtime class as before.  macOS/Linux have no priority
+    classes and raising the nice level needs root, so leave it unchanged."""
+    if sys.platform != "win32":
+        return
+    p = psutil.Process(os.getpid())
+    p.nice(psutil.REALTIME_PRIORITY_CLASS)
+    print("Current process priority:", p.nice())
+
+
 if __name__ == "__main__":
     _prepare_runtime_environment()
     app = QApplication(sys.argv)
     window = MainWindow()
-    # 현재 프로세스 객체 가져오기
-    p = psutil.Process(os.getpid())
-
-    # 우선순위 설정 (예: HIGH_PRIORITY_CLASS)
-    p.nice(
-        psutil.REALTIME_PRIORITY_CLASS
-    )  # 다른 옵션: IDLE_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS 등
-    # 우선순위 확인
-    print("Current process priority:", p.nice())
+    _raise_process_priority()
 
     # 로직 함수들을 메인 윈도우 클래스에 연결
     window.connect_device = lambda: logic.connect_device(window)

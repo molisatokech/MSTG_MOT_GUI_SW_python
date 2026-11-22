@@ -103,6 +103,38 @@ python main.py
 - candleLight 펌웨어를 설치한 장비는 `CANable V2 Pro (candleLight)`을 선택하고 첫 번째 장비의 Channel을 `0`으로 설정합니다.
 - 이 프로그램의 메시지는 Classic CAN 2.0 형식이며 CAN-FD 모드는 사용하지 않습니다.
 
+### macOS에서 실행 (CANable)
+
+- PyQt5 GUI는 macOS에서도 동작합니다(프로세스 우선순위 상향은 Windows에서만 적용).
+- 프로젝트 루트에서 가상환경을 만들고 실행합니다.
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python main.py
+```
+
+- CAN Device에서 `CANable V2 Pro (SLCAN)`을 고르면 `/dev/cu.usbmodem…` 포트가 자동 탐지됩니다.
+- Kvaser·PCAN은 Windows 전용 드라이버가 필요해 macOS에서는 쓰지 않습니다.
+
+## CANopen 탭 (CiA 402 Profile Velocity)
+
+CANopen 모드(CANMode=1)로 설정된 드라이브를 상단 바에서 연결한 같은 CAN 장치로 제어합니다.
+MSTG(DBC) 탭과 같은 수신 스레드를 공유하므로 CAN 포트를 따로 열지 않습니다.
+
+- `Read Identity`: 0x1000/0x1018/0x100A/0x6041/0x1001 조회(NMT STOPPED이면 먼저 Pre-Op으로 바꿈)
+- `Start Comm`: PRE-OP에서 SDO로 구동 해제·모드 3·목표 0 설정, PDO COB-ID 확인, 마스터 하트비트(노드 127)와
+  SYNC(장치 0x1006 주기, RPDO1을 SYNC 직전 원자 송신) 시작, 0x1001이 0일 때 NMT OPERATIONAL(하트비트로 확인)
+- `Servo ON` / `Servo OFF` / `Quick Stop` / `Fault Reset`, 목표 속도(rpm, `Max |rpm|`로 제한, 기본 1000)
+- `Stop Comm`: 속도 0 → SWITCH ON DISABLED → NMT STOPPED 확인 → SYNC·하트비트 중지.
+  `Disconnect`·창 닫기에서도 같은 순서로 먼저 정지합니다.
+- 상태: NMT, CiA 402 상태, statusword, 모드, 실제/목표 속도, 603F, 1001, SYNC 간격, TPDO 수, EMCY 로그
+- 속도 그래프(최근 30 s), EDS 객체 트리와 SDO 읽기/쓰기(쓰기는 확인 후 단발 전송)
+- 기본 EDS: `eds/TRBO_CiA402_Profile_Velocity_Device.eds`(펌웨어 저장소 `Release/CANopen_Database`와 같은 파일)
+- CANopen 통신을 시작하면 Single/Multi의 MSTG 주기 송신은 자동으로 멈춥니다.
+
+프로토콜 시퀀스는 펌웨어 저장소 `Tools/CANopen/examples/python_canopen_cia402/common.py`(실기 검증)를 따릅니다.
+
 ## 탭별 동작 설명
 ### Single 탭
 단일 노드를 기준으로 메시지를 조회/수정/송신하는 기본 운용 화면입니다.

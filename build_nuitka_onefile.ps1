@@ -46,6 +46,8 @@ $nuitkaArgs = @(
     "--include-package=serial",
     "--include-package=usb",
     "--include-package=gs_usb",
+    "--include-package=canopen",
+    "--include-data-dir=$(Join-Path $ProjectRoot 'eds')=eds",
     "--include-module=psutil",
     "--include-package-data=pyqtgraph",
     "--nofollow-import-to=PySide6,PySide2,PyQt6,shiboken6,matplotlib,scipy,PIL",

@@ -25,7 +25,18 @@ class CANReceiver(QThread):
                 time.sleep(0.1)
                 continue
             try:
-                msg = self.main_window.bus.recv(timeout=0.0)
+                # A short blocking wait instead of a 0 s poll: the old loop
+                # spun one CPU core at 100 % between frames.
+                msg = self.main_window.bus.recv(timeout=0.005)
+                if msg is not None:
+                    # CANopen shares this single reader (two readers on one
+                    # SLCAN port would split the frames between them).
+                    network = getattr(self.main_window, "canopen_network", None)
+                    if network is not None and not msg.is_error_frame:
+                        try:
+                            network.notify(msg.arbitration_id, msg.data, msg.timestamp)
+                        except Exception as e:
+                            self.log_debug(f"CANopen dispatch error: {e}")
                 if msg is not None and msg.arbitration_id != 0:
                     self.add_message(msg)
                     self.message_received.emit(msg)

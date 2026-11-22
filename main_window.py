@@ -21,7 +21,13 @@ from main_window_logic import handle_received_message
 from bootloader_update import ProgressThread, StateMachine
 from PyQt5.QtGui import QIcon
 from custom_viewbox import ZoomableViewBox
-from can_adapter import CAN_DEVICE_OPTIONS, default_channel, detect_canable_slcan_channels
+from canopen_panel import CanopenPanel
+from can_adapter import (
+    CAN_DEVICE_OPTIONS,
+    default_channel,
+    detect_canable_slcan_channels,
+    serial_port_placeholder,
+)
 
 
 def get_application_resource_dir():
@@ -53,6 +59,9 @@ class MainWindow(QMainWindow):
         }
         self.message_data = {}
         self.bus = None
+        # Set while the CANopen tab has a drive attached; CANReceiver feeds
+        # every received frame to it (one reader per CAN port).
+        self.canopen_network = None
         self.graph_data = {}
         self.pause_time_axis = False
         self.time_axis_timer = QTimer()
@@ -157,6 +166,9 @@ class MainWindow(QMainWindow):
         self.bcu_tab.setLayout(self.bcu_tab_layout)
         self.tabs.addTab(self.bcu_tab, "BCU")
 
+        self.canopen_panel = CanopenPanel(self)
+        self.tabs.addTab(self.canopen_panel, "CANopen")
+
         layout.addWidget(self.tabs)
 
     def _single_like_context_key_for_tab(self, tab_name: str) -> str:
@@ -224,6 +236,8 @@ class MainWindow(QMainWindow):
         label = self.tabs.tabText(index).lower()
         if "multi" in label:
             self.active_tab = "multi"
+        elif "canopen" in label:
+            self.active_tab = "canopen"
         elif "bcu" in label:
             self.active_tab = "bcu"
         else:
@@ -356,7 +370,7 @@ class MainWindow(QMainWindow):
 
         self.channel_input.setText(default_channel(interface))
         if is_slcan:
-            self.channel_input.setPlaceholderText("COM port, e.g. COM6")
+            self.channel_input.setPlaceholderText(serial_port_placeholder())
             self._detect_canable(show_result=False)
         elif interface == "gs_usb":
             self.channel_input.setPlaceholderText("USB device index, e.g. 0")
@@ -1541,6 +1555,7 @@ class MainWindow(QMainWindow):
                 logic.disconnect_device(self)
             except can.CanError:
                 pass
+        self.canopen_panel.worker.shutdown()
         if self.progress_thread:
             self.progress_thread.stop()
         event.accept()

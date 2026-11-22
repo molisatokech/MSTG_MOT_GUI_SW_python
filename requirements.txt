@@ -1,3 +1,4 @@
+canopen==2.3.0
 cantools==38.0.2
 intelhex==2.3.0
 psutil==7.2.1
