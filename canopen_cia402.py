@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import math
+import sys
 import threading
 import time
 from pathlib import Path
@@ -68,9 +69,61 @@ def heartbeat_config(consumer: int, producer_ms: int, device_node: int):
     return master[0], master[1], device_timeout
 
 
+class _MacActivity:
+    """NSProcessInfo activity that keeps macOS from App-Napping the GUI.
+
+    A Cocoa app whose window is behind another app gets its timers coalesced
+    and its threads throttled; the 10 ms SYNC and the master heartbeat then
+    stall long enough for the drive's heartbeat consumer to time out (EMCY
+    0x8130, drop to PRE-OPERATIONAL).  Pure ctypes, no pyobjc needed.
+    """
+    # NSActivityUserInitiated | NSActivityLatencyCritical
+    OPTIONS = 0x00FFFFFF | 0xFF00000000
+
+    def __init__(self):
+        import ctypes.util
+        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Foundation.framework/Foundation")
+        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        send = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+        msg = lambda *types: ctypes.CFUNCTYPE(*types)(send)  # noqa: E731
+        sel, cls = objc.sel_registerName, objc.objc_getClass
+        vp = ctypes.c_void_p
+        info = msg(vp, vp, vp)(cls(b"NSProcessInfo"), sel(b"processInfo"))
+        reason = msg(vp, vp, vp, ctypes.c_char_p)(
+            cls(b"NSString"), sel(b"stringWithUTF8String:"), b"CANopen SYNC and heartbeat")
+        token = msg(vp, vp, vp, ctypes.c_uint64, vp)(
+            info, sel(b"beginActivityWithOptions:reason:"), self.OPTIONS, reason)
+        self._token = msg(vp, vp, vp)(token, sel(b"retain"))
+        self._end = lambda: msg(None, vp, vp, vp)(info, sel(b"endActivity:"), self._token)
+        self._release = lambda: msg(None, vp, vp)(self._token, sel(b"release"))
+
+    def close(self):
+        if self._token:
+            self._end()
+            self._release()
+            self._token = None
+
+
 @contextlib.contextmanager
 def high_resolution_timer():
-    """1 ms Windows timer resolution for the 10 ms SYNC thread (no-op elsewhere)."""
+    """Keep the 10 ms SYNC thread on time: 1 ms timer resolution on Windows,
+    App Nap / timer-coalescing opt-out on macOS (no-op elsewhere)."""
+    if sys.platform == "darwin":
+        activity = None
+        try:
+            activity = _MacActivity()
+        except Exception:
+            activity = None
+        try:
+            yield activity is not None
+        finally:
+            if activity is not None:
+                activity.close()
+        return
     if not hasattr(ctypes, "WinDLL"):
         yield False
         return
@@ -104,6 +157,35 @@ def serialise_bus_writes(bus) -> None:
     bus._mstg_send_serialised = True
 
 
+def _mac_realtime_thread(period_s: float) -> bool:
+    """Mach time-constraint policy for the calling thread (macOS only).
+
+    The drive faults its SYNC consumer after 1.5 periods (15 ms at 10 ms), so
+    the SYNC thread must not be parked behind GUI work or timer coalescing.
+    """
+    if sys.platform != "darwin":
+        return False
+    try:
+        import ctypes.util
+
+        class _Timebase(ctypes.Structure):
+            _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+        libc = ctypes.CDLL(ctypes.util.find_library("c"))
+        tb = _Timebase()
+        libc.mach_timebase_info(ctypes.byref(tb))
+        to_abs = lambda seconds: int(seconds * 1e9 * tb.denom / tb.numer)  # noqa: E731
+        # period, computation, constraint, preemptible
+        policy = (ctypes.c_uint32 * 4)(to_abs(period_s), to_abs(0.001),
+                                       to_abs(min(period_s / 2.0, 0.005)), 1)
+        libc.mach_thread_self.restype = ctypes.c_uint32
+        THREAD_TIME_CONSTRAINT_POLICY = 2
+        return libc.thread_policy_set(libc.mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
+                                      policy, 4) == 0
+    except Exception:
+        return False
+
+
 class NonBunchingSyncProducer:
     """SYNC on a deadline without replaying missed periods (see common.py)."""
 
@@ -120,14 +202,21 @@ class NonBunchingSyncProducer:
         self.max_gap_s: float | None = None
         self._last_sent: float | None = None
         self.error: str | None = None
+        self.realtime = False
+        self._switch_interval: float | None = None
 
     def start(self) -> None:
         if self._thread is None:
+            # A shorter GIL switch interval lets the SYNC thread take the GIL
+            # back from the GUI/receive threads within ~1 ms (default 5 ms).
+            self._switch_interval = sys.getswitchinterval()
+            sys.setswitchinterval(0.0005)
             self._thread = threading.Thread(target=self._run, name="canopen-sync",
                                             daemon=True)
             self._thread.start()
 
     def _run(self) -> None:
+        self.realtime = _mac_realtime_thread(self.period_s)
         next_sync = time.perf_counter()
         lead_s = min(0.003, self.period_s / 2.0)
         try:
@@ -165,6 +254,9 @@ class NonBunchingSyncProducer:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+        if self._switch_interval is not None:
+            sys.setswitchinterval(self._switch_interval)
+            self._switch_interval = None
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
@@ -173,6 +265,7 @@ class NonBunchingSyncProducer:
                 "minGapMs": None if self.min_gap_s is None else round(self.min_gap_s * 1e3, 2),
                 "maxGapMs": None if self.max_gap_s is None else round(self.max_gap_s * 1e3, 2),
                 "error": self.error,
+                "realtime": self.realtime,
             }
 
 

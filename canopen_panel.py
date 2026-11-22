@@ -89,6 +89,7 @@ class CanopenPanel(QWidget):
         self._actual = deque()
         self._target = deque()
         self._last_sample_count = -1
+        self._last_hb = None
         self._build_ui()
         self._load_od(self.eds_input.text())
         self.status_timer = QTimer(self)
@@ -193,6 +194,11 @@ class CanopenPanel(QWidget):
 
         status = QGroupBox("Status")
         sf = QFormLayout(status)
+        # macOS style right-aligns labels and centres the form; keep both left
+        # so the values sit next to their names.
+        sf.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        sf.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
+        sf.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         fixed_font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
         self.status_labels = {}
         for key, text in (("nmt", "NMT"), ("state", "CiA 402 state"),
@@ -225,6 +231,7 @@ class CanopenPanel(QWidget):
         self.plot.setBackground("w")
         self.plot.showGrid(x=True, y=True, alpha=0.3)
         self.plot.setLabel("left", "Velocity", units="rpm")
+        self.plot.getAxis("left").enableAutoSIPrefix(False)  # no "mrpm" near zero
         self.plot.setLabel("bottom", "Time", units="s")
         self.plot.addLegend()
         self.actual_curve = self.plot.plot(pen=pg.mkPen("#1f77b4", width=2), name="actual")
@@ -531,6 +538,11 @@ class CanopenPanel(QWidget):
         snap = drive.monitor.snapshot()
         lab = self.status_labels
         hb = snap["heartbeat"]
+        if (drive.communication_started and self._last_hb == 0x05
+                and hb is not None and hb != 0x05):
+            self._log("WARNING: drive left OPERATIONAL (now %s); check EMCY. "
+                      "Stop Comm, then Start Comm to resume." % NMT_NAMES.get(hb, "0x%02X" % hb))
+        self._last_hb = hb
         if hb is None:
             lab["nmt"].setText("-")
         else:
@@ -548,7 +560,7 @@ class CanopenPanel(QWidget):
         lab["register"].setText("-" if reg is None else "0x%02X" % reg)
         lab["register"].setStyleSheet("color: red" if reg else "")
         sync = drive.sync_stats()
-        lab["sync"].setText("off" if sync is None else "%7d sent, gap %5s–%5s ms%s" % (
+        lab["sync"].setText("off" if sync is None else "%d sent, gap %s–%s ms%s" % (
             sync["sent"], sync["minGapMs"], sync["maxGapMs"],
             ("  ERROR " + sync["error"]) if sync["error"] else ""))
         lab["pdo"].setText(", ".join("0x%03X:%d" % kv for kv in sorted(snap["pdoCounts"].items())))
