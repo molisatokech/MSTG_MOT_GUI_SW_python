@@ -626,10 +626,33 @@ class Cia402Drive:
                      and abs(self.monitor.velocity_rpm() - target_rpm) <= tolerance_rpm),
             timeout_s, 0.02)
 
+    def _zero_rpdo_command(self) -> None:
+        """Make the cyclic RPDO harmless too, so a later return to OPERATIONAL
+        does not re-enable what an SDO stop just disabled."""
+        self.target_rpm = 0.0
+        with contextlib.suppress(Exception):
+            self.node.rpdo[1]["Target velocity"].raw = 0
+            self.node.rpdo[1]["Controlword"].raw = 0
+
+    def _servo_off_sdo(self) -> str:
+        """Servo OFF without OPERATIONAL (never started, or the drive fell to
+        PRE-OP while enabled): zero target by SDO, wait for the ramp, disable."""
+        self._zero_rpdo_command()
+        self.node.sdo[0x60FF].raw = 0
+        with contextlib.suppress(Exception):
+            self.wait_for(lambda: abs(self.read_int(0x606C)) / VELOCITY_UNITS_PER_RPM <= 20.0,
+                          10.0, 0.05)
+        if self._sdo_state() == "FAULT":
+            return "FAULT"
+        self.node.sdo[0x6040].raw = 0
+        self.wait_for(lambda: self._sdo_state() in ("SWITCH ON DISABLED", "FAULT"), 2.0, 0.05)
+        return self._sdo_state()
+
     def servo_off(self) -> str:
-        """Ramp to zero, then SWITCH ON DISABLED."""
+        """Ramp to zero, then SWITCH ON DISABLED (RPDO in OP, SDO otherwise)."""
         with self._lock:
-            self._require_operational()
+            if not self._operational():
+                return self._servo_off_sdo()
             self.set_velocity_rpm(0.0)
             self.wait_speed(0.0, 20.0, 10.0)
             if self.node.state == "FAULT":
@@ -637,8 +660,14 @@ class Cia402Drive:
             return self._request_state("SWITCH ON DISABLED")
 
     def quick_stop(self) -> str:
+        """Quick stop (RPDO in OP, SDO otherwise)."""
         with self._lock:
-            self._require_operational()
+            if not self._operational():
+                self._zero_rpdo_command()
+                self.node.sdo[0x6040].raw = 0x0002
+                self.wait_for(lambda: self._sdo_state() in ("SWITCH ON DISABLED", "FAULT"),
+                              5.0, 0.05)
+                return self._sdo_state()
             self.node.controlword = 0x0002
             self.wait_for(lambda: self.node.state in ("SWITCH ON DISABLED", "FAULT"), 5.0)
             self.target_rpm = 0.0

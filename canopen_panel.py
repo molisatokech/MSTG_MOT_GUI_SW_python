@@ -333,9 +333,12 @@ class CanopenPanel(QWidget):
         connected = self._bus() is not None
         self.start_button.setEnabled(connected and not started)
         self.stop_button.setEnabled(started)
-        for b in (self.servo_on_button, self.servo_off_button, self.quick_stop_button,
-                  self.apply_button, self.zero_button):
+        for b in (self.servo_on_button, self.apply_button, self.zero_button):
             b.setEnabled(started)
+        # Stopping must always be possible: by SDO when the drive is not
+        # OPERATIONAL (never started, or it fell to PRE-OP while enabled).
+        self.servo_off_button.setEnabled(connected)
+        self.quick_stop_button.setEnabled(connected)
         for b in self.nmt_buttons:
             b.setEnabled(connected and not started)
         self.node_spin.setEnabled(not started)
@@ -549,7 +552,12 @@ class CanopenPanel(QWidget):
             stale = snap["heartbeatAgeS"] is not None and snap["heartbeatAgeS"] > 1.0
             lab["nmt"].setText(NMT_NAMES.get(hb, "0x%02X" % hb) + ("  (heartbeat lost)" if stale else ""))
         sw = snap["statusword"]
-        lab["state"].setText(snap["state"] or "-")
+        # TPDOs stop outside OPERATIONAL: the PDO fields are then the last
+        # values received, not the drive's present state.
+        stale = hb is not None and hb != 0x05
+        for key in ("state", "statusword", "mode", "actual"):
+            lab[key].setStyleSheet("color: gray" if stale else "")
+        lab["state"].setText((snap["state"] or "-") + ("  (last TPDO)" if stale else ""))
         lab["statusword"].setText("-" if sw is None else "0x%04X" % sw)
         lab["mode"].setText("-" if snap["modeDisplay"] is None else str(snap["modeDisplay"]))
         actual = snap["velocityRpm"]
