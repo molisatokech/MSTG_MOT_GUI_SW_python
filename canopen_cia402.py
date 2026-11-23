@@ -42,6 +42,17 @@ NMT_NAMES = {0x00: "BOOTUP", 0x04: "STOPPED", 0x05: "OPERATIONAL",
              0x7F: "PRE-OPERATIONAL"}
 
 
+# Objects whose write is an action, not a setting: store/restore parameters,
+# the controlword, and the manufacturer area (calibration and service
+# commands live there).
+_NO_RETRY_WRITE = frozenset({0x1010, 0x1011, 0x6040})
+
+
+def write_retry_safe(index: int) -> bool:
+    """True when writing ``index`` twice has the same effect as once."""
+    return index not in _NO_RETRY_WRITE and not 0x2000 <= index <= 0x5FFF
+
+
 def statusword_state(value: int) -> str:
     """Decode the CiA 402 state while ignoring legitimate option bits."""
     for state, (mask, expected) in State402.SW_MASK.items():
@@ -136,11 +147,75 @@ def high_resolution_timer():
             winmm.timeEndPeriod(1)
 
 
+# The drive answers each SYNC with a burst of TPDOs (0x181..0x481).  A frame
+# from this master with a higher COB-ID that meets that burst loses
+# arbitration, and the CANable SLCAN adapter then drops it instead of
+# retransmitting (bench 2026-11-23: in OP, 0x7E0 lost 70/3000, 0x0F0 0/3000,
+# PRE-OP 0/1500).  SDO requests and the master heartbeat are therefore held
+# for the quiet part of the SYNC cycle: after the burst (it reached the Mac
+# 0.8-3.6 ms after the SYNC send on the bench), before the RPDO
+# that precedes the next SYNC.
+QUIET_AFTER_SYNC_S = 0.003
+QUIET_BEFORE_RPDO_S = 0.0005
+
+
+def quiet_wait_s(since_sync_s: float, period_s: float, rpdo_lead_s: float) -> float:
+    """Seconds to wait so a send lands in the quiet part of the SYNC cycle.
+
+    ``since_sync_s`` is the time since the last SYNC send started.  Zero when
+    already inside the window, or when SYNC has stalled (more than 1.5
+    periods): with no cycle there is no burst to avoid.
+    """
+    if period_s <= 0.0 or since_sync_s < 0.0 or since_sync_s > 1.5 * period_s:
+        return 0.0
+    opens = min(QUIET_AFTER_SYNC_S, period_s / 3.0)
+    closes = period_s - rpdo_lead_s - QUIET_BEFORE_RPDO_S
+    if closes <= opens:
+        return 0.0
+    if since_sync_s < opens:
+        return opens - since_sync_s
+    if since_sync_s <= closes:
+        return 0.0
+    return period_s - since_sync_s + opens
+
+
+def _sdo_request(arbitration_id: int) -> bool:
+    return 0x600 <= arbitration_id <= 0x67F
+
+
+def _heartbeat(arbitration_id: int) -> bool:
+    return 0x700 <= arbitration_id <= 0x77F
+
+
+def hold_for_quiet(bus) -> None:
+    """Sleep until the quiet part of the SYNC cycle; no-op without SYNC.
+
+    Call it with no lock held that the SYNC thread needs: python-canopen's
+    Network.send_message holds its send_lock around bus.send, so SDO waits
+    in front of that call (see Cia402Drive), never inside bus.send.
+    """
+    cycle = getattr(bus, "_mstg_sync_cycle", None)
+    if cycle is None:
+        return
+    for _ in range(3):
+        last = getattr(bus, "_mstg_last_sync_send_started", None)
+        if last is None:
+            return
+        wait = quiet_wait_s(time.perf_counter() - last, *cycle)
+        if wait <= 0.0:
+            return
+        time.sleep(wait)
+
+
 def serialise_bus_writes(bus) -> None:
     """Serialise bus.send across the GUI, SYNC and heartbeat threads.
 
     pyserial on Windows has one OVERLAPPED write structure per port; the SYNC
-    thread also needs the instant it really owns the port.  Idempotent.
+    thread also needs the instant it really owns the port.  While a SYNC
+    producer is running (it sets ``_mstg_sync_cycle``), the master heartbeat
+    waits here for the quiet part of the cycle: python-can's periodic thread
+    sends it straight to bus.send, holding no lock SYNC needs.  SDO requests
+    wait one level up, in Cia402Drive.  Idempotent.
     """
     if getattr(bus, "_mstg_send_serialised", False):
         return
@@ -148,6 +223,8 @@ def serialise_bus_writes(bus) -> None:
     original_send = bus.send
 
     def locked_send(message, timeout=None):
+        if _heartbeat(message.arbitration_id):
+            hold_for_quiet(bus)
         with lock:
             if message.arbitration_id == 0x080 and len(message.data) == 0:
                 bus._mstg_last_sync_send_started = time.perf_counter()
@@ -207,6 +284,9 @@ class NonBunchingSyncProducer:
 
     def start(self) -> None:
         if self._thread is None:
+            # serialise_bus_writes() reads this to keep SDO requests out of
+            # the TPDO burst that answers each SYNC.
+            self.network.bus._mstg_sync_cycle = (self.period_s, min(0.003, self.period_s / 2.0))
             # A shorter GIL switch interval lets the SYNC thread take the GIL
             # back from the GUI/receive threads within ~1 ms (default 5 ms).
             self._switch_interval = sys.getswitchinterval()
@@ -254,6 +334,8 @@ class NonBunchingSyncProducer:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+        with contextlib.suppress(AttributeError):
+            self.network.bus._mstg_sync_cycle = None
         if self._switch_interval is not None:
             sys.setswitchinterval(self._switch_interval)
             self._switch_interval = None
@@ -382,6 +464,16 @@ class Cia402Drive:
             raise ValueError("node id must be 1..127")
         serialise_bus_writes(bus)
         self.network = canopen.Network(bus)
+        network_send = self.network.send_message
+
+        def send_message(can_id, data, remote=False):
+            # Before Network.send_message takes its send_lock, so the wait
+            # never holds up the SYNC thread.
+            if _sdo_request(can_id):
+                hold_for_quiet(bus)
+            return network_send(can_id, data, remote)
+
+        self.network.send_message = send_message
         self.node = BaseNode402(node_id, str(eds))
         self.network.add_node(self.node)
         self.node.sdo.RESPONSE_TIMEOUT = sdo_timeout_s
@@ -426,8 +518,21 @@ class Cia402Drive:
         return int(self.read_raw(index, subindex)[0])
 
     def write_raw(self, index: int, subindex: int, value: Any) -> None:
-        """Single-shot write (command objects must never be repeated)."""
-        self._variable(index, subindex).raw = value
+        """Write once; a parameter write is repeated once on a lost frame.
+
+        A timeout almost always means the request never reached the drive
+        (see QUIET_AFTER_SYNC_S), and writing the same parameter twice is
+        harmless.  Command objects are never repeated: a lost response would
+        execute them twice.
+        """
+        variable = self._variable(index, subindex)
+        try:
+            variable.raw = value
+        except SdoCommunicationError:
+            if not write_retry_safe(index):
+                raise
+            time.sleep(0.05)
+            variable.raw = value
 
     def describe(self, index: int, subindex: int = 0) -> dict[str, Any]:
         od = self._variable(index, subindex).od
