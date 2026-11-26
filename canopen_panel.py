@@ -23,12 +23,15 @@ from PyQt5.QtWidgets import (
     QSizePolicy, QSpinBox, QSplitter, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+import main_window_logic as logic
 from canopen_cia402 import (
-    NMT_NAMES, Cia402Drive,
+    NMT_NAMES, NMT_OPERATIONAL, Cia402Drive,
 )
 
 EDS_NAME = "TRBO_CiA402_Profile_Velocity_Device.eds"
 GRAPH_WINDOW_S = 30.0
+# Disconnect waits this long for the safe stop (ramp, disable, NMT STOPPED).
+SHUTDOWN_TIMEOUT_S = 15.0
 # CiA 402 states with the power stage off: a stop command that ends
 # anywhere else did not stop the drive.
 DISABLED_STATES = frozenset({"SWITCH ON DISABLED", "READY TO SWITCH ON",
@@ -85,6 +88,10 @@ class CanopenPanel(QWidget):
         self.main_window = main_window
         self.drive: Cia402Drive | None = None
         self._drive_key = None
+        # True from the Start Comm click until its job has finished: the
+        # PRE-OP setup already talks SDO before communication_started is set,
+        # so the MSTG/bootloader guard must hold the bus from here.
+        self.comm_starting = False
         self.worker = _Worker()
         self.od = None
         self._emcy_shown = 0
@@ -317,15 +324,21 @@ class CanopenPanel(QWidget):
             except Exception as exc:
                 self._log("detach: %s" % exc)
 
-    def _run(self, title, fn, done=None):
-        """Create/reuse the drive in the GUI thread, run fn(drive) on the worker."""
+    def _run(self, title, fn, done=None, always=None):
+        """Create/reuse the drive in the GUI thread, run fn(drive) on the worker.
+
+        ``done(result)`` runs on success only, ``always()`` in every case."""
         try:
             drive = self._ensure_drive()
         except Exception as exc:
+            if always is not None:
+                always()
             QMessageBox.warning(self, "CANopen", str(exc))
             return
 
         def callback(result, error):
+            if always is not None:
+                always()
             if error and "No SDO response" in error:
                 error += ("\n\nA node in NMT STOPPED does not answer SDO: "
                           "press NMT Pre-Op (or Read Identity) first.")
@@ -377,7 +390,20 @@ class CanopenPanel(QWidget):
         self._run("Read Identity", lambda d: d.identity(), done)
 
     def start_comm(self):
-        self._stop_mstg_periodic_senders()
+        if logic.bootloader_running(self.main_window):
+            # The update may also be stuck waiting for a lost final response.
+            answer = QMessageBox.question(
+                self, "CANopen",
+                "A firmware update is running on this bus (or waiting for the "
+                "drive's final response).\n\nAbort the update and start CANopen?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return
+            logic.abort_bootloader(self.main_window)
+        # MSTG DBC frames must not share the bus with an active CANopen master.
+        logic.stop_mstg_periodic(self.main_window)
+        self.main_window._mstg_blocked_shown = False   # one notice per session
+        self.comm_starting = True
         self._clear_graph()
         self._log("Start communication …")
 
@@ -390,7 +416,10 @@ class CanopenPanel(QWidget):
         def started(result):
             snap, period_s = result
             self._log("NMT OPERATIONAL, SYNC %.0f ms, state %s" % (period_s * 1e3, snap.get("state")))
-        self._run("Start Comm", job, started)
+        self._run("Start Comm", job, started, always=self._comm_start_finished)
+
+    def _comm_start_finished(self):
+        self.comm_starting = False
 
     def stop_comm(self):
         self._log("Stop communication …")
@@ -453,21 +482,6 @@ class CanopenPanel(QWidget):
         self.target_spin.setRange(-value, value)
         if self.drive is not None:
             self.drive.max_rpm = float(value)
-
-    def _stop_mstg_periodic_senders(self):
-        """MSTG DBC frames must not share the bus with an active CANopen master."""
-        w = self.main_window
-        for name in ("pos_checkbox", "vel_checkbox", "torq_checkbox"):
-            box = getattr(w, name, None)
-            if box is not None and box.isChecked():
-                box.setChecked(False)
-        for name in ("send_timer", "multi_send_timer"):
-            timer = getattr(w, name, None)
-            if timer is not None:
-                timer.stop()
-        button = getattr(w, "multi_start_button", None)
-        if button is not None and button.isChecked():
-            button.setChecked(False)
 
     # ------------------------------------------------------------------ SDO
     def _sdo_address(self):
@@ -570,8 +584,8 @@ class CanopenPanel(QWidget):
         snap = drive.monitor.snapshot()
         lab = self.status_labels
         hb = snap["heartbeat"]
-        if (drive.communication_started and self._last_hb == 0x05
-                and hb is not None and hb != 0x05):
+        if (drive.communication_started and self._last_hb == NMT_OPERATIONAL
+                and hb is not None and hb != NMT_OPERATIONAL):
             self._log("WARNING: drive left OPERATIONAL (now %s); check EMCY. "
                       "Stop Comm, then Start Comm to resume." % NMT_NAMES.get(hb, "0x%02X" % hb))
         self._last_hb = hb
@@ -585,7 +599,7 @@ class CanopenPanel(QWidget):
         sw = snap["statusword"]
         # TPDOs stop outside OPERATIONAL: the PDO fields are then the last
         # values received, not the drive's present state.
-        stale = hb is not None and hb != 0x05
+        stale = hb is not None and hb != NMT_OPERATIONAL
         for key in ("state", "statusword", "mode", "actual"):
             lab[key].setStyleSheet("color: gray" if stale else "")
         lab["state"].setText((snap["state"] or "-") + ("  (last TPDO)" if stale else ""))
@@ -624,17 +638,19 @@ class CanopenPanel(QWidget):
                 self.target_curve.setData(list(self._t), list(self._target))
 
     # ------------------------------------------------------------ shutdown
-    def shutdown(self, wait: bool = True):
-        """Safe stop and detach before the CAN device is closed (blocking)."""
+    def shutdown(self):
+        """Safe stop and detach before the CAN device is closed (blocking).
+
+        The network stays attached to the receive thread until close() has
+        finished: the stop sequence needs the heartbeat and TPDO feedback."""
         self.status_timer.stop()
         drive = self.drive
         if drive is not None:
             future = self.worker.submit(lambda: drive.close())
-            if wait:
-                try:
-                    future.result(timeout=15)
-                except Exception as exc:
-                    print("CANopen shutdown:", exc)
+            try:
+                future.result(timeout=SHUTDOWN_TIMEOUT_S)
+            except Exception as exc:
+                print("CANopen shutdown:", exc)
             self.drive = None
             self.main_window.canopen_network = None
         self.status_timer.start(50)

@@ -9,7 +9,6 @@ import psutil
 from PyQt5.QtWidgets import QApplication
 
 from main_window import MainWindow
-import main_window_logic as logic
 
 
 def _prepare_runtime_environment():
@@ -76,37 +75,6 @@ if __name__ == "__main__":
     window = MainWindow()
     _error_sink = lambda text: _show_error_in_window(window, text)  # noqa: E731
     _raise_process_priority()
-
-    # 로직 함수들을 메인 윈도우 클래스에 연결
-    window.connect_device = lambda: logic.connect_device(window)
-    window.disconnect_device = lambda: logic.disconnect_device(window)
-    window.load_dbc_file = lambda: logic.load_dbc_file(window)
-    window.show_message = lambda title, message: logic.show_message(
-        window, title, message
-    )
-    window.scan_can_bus = lambda: logic.scan_can_bus(window)
-    window.finish_scan = lambda: logic.finish_scan(window)
-    window.update_message = lambda: logic.update_message(window)
-    window.send_message = lambda message_name: logic.send_message(window, message_name)
-    window.control_mode_changed = lambda: logic.control_mode_changed(window)
-    window.send_messages = lambda: logic.send_messages(window)
-    window.send_messages_containing = lambda keyword: logic.send_messages_containing(
-        window, keyword
-    )
-    window.update_data_display = lambda: logic.update_data_display(window)
-    window.update_data_fields = lambda decoded_data: logic.update_data_fields(
-        window, decoded_data
-    )
-    window.update_message_list = lambda: logic.update_message_list(window)
-    window.update_graph_data_combo = lambda: logic.update_graph_data_combo(window)
-    window.update_graph = lambda: logic.update_graph(window)
-    window.toggle_time_axis = lambda: logic.toggle_time_axis(window)
-    window.clear_graph = lambda: logic.clear_graph(window)
-    window.toggle_auto_scale = lambda: logic.toggle_auto_scale(window)
-
-    window.message_list.itemClicked.connect(
-        lambda item: logic.select_message(window, item)
-    )
 
     window.show()
     sys.exit(app.exec_())

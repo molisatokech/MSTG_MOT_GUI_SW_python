@@ -38,6 +38,11 @@ VELOCITY_UNITS_PER_RPM = 10.0
 NMT_OPERATIONAL = 0x05
 NMT_PRE_OPERATIONAL = 0x7F
 NMT_STOPPED = 0x04
+# Below this |actual velocity| the shaft counts as stopped before disabling.
+STANDSTILL_RPM = 20.0
+# Longest wait for the ramp to standstill before disabling anyway.
+SERVO_OFF_RAMP_TIMEOUT_S = 10.0
+STOP_COMM_RAMP_TIMEOUT_S = 5.0
 NMT_NAMES = {0x00: "BOOTUP", 0x04: "STOPPED", 0x05: "OPERATIONAL",
              0x7F: "PRE-OPERATIONAL"}
 
@@ -768,8 +773,8 @@ class Cia402Drive:
         self._set_rpdo(target_units=0)
         self.node.sdo[0x60FF].raw = 0
         with contextlib.suppress(Exception):
-            self.wait_for(lambda: abs(self.read_int(0x606C)) / VELOCITY_UNITS_PER_RPM <= 20.0,
-                          10.0, 0.05)
+            self.wait_for(lambda: abs(self.read_int(0x606C)) / VELOCITY_UNITS_PER_RPM
+                          <= STANDSTILL_RPM, SERVO_OFF_RAMP_TIMEOUT_S, 0.05)
         if self._sdo_state() == "FAULT":
             self._set_rpdo(controlword=0)
             return "FAULT"
@@ -784,7 +789,7 @@ class Cia402Drive:
             if not self._operational():
                 return self._servo_off_sdo()
             self.set_velocity_rpm(0.0)
-            self.wait_speed(0.0, 20.0, 10.0)
+            self.wait_speed(0.0, STANDSTILL_RPM, SERVO_OFF_RAMP_TIMEOUT_S)
             if self.node.state == "FAULT":
                 return "FAULT"
             return self._request_state("SWITCH ON DISABLED")
@@ -834,7 +839,8 @@ class Cia402Drive:
             try:
                 if self._rpdo_started and self._operational():
                     self.set_velocity_rpm(0.0)
-                    result["stopped"] = self.wait_speed(0.0, 20.0, 5.0)
+                    result["stopped"] = self.wait_speed(0.0, STANDSTILL_RPM,
+                                                        STOP_COMM_RAMP_TIMEOUT_S)
                     if node.state != "FAULT":
                         result["state"] = self._request_state("SWITCH ON DISABLED")
                     else:

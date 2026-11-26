@@ -300,14 +300,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "torq_checkbox"):
             self.torq_checkbox.setVisible(not is_bcu)
 
-        if is_bcu and hasattr(self, "send_timer"):
-            self.send_timer.stop()
-            for checkbox in (getattr(self, "pos_checkbox", None), getattr(self, "vel_checkbox", None), getattr(self, "torq_checkbox", None)):
-                if checkbox is None:
-                    continue
-                checkbox.blockSignals(True)
-                checkbox.setChecked(False)
-                checkbox.blockSignals(False)
+        if is_bcu:
+            logic.stop_mstg_periodic(self)
 
     def setup_top_bar(self, layout):
         top_layout = QHBoxLayout()
@@ -525,6 +519,8 @@ class MainWindow(QMainWindow):
         self.multi_send_timer.setInterval(value)
 
     def _toggle_multi_sending(self, checked: bool):
+        if checked and logic.mstg_tx_blocked(self):
+            return  # the button was unchecked again, which stopped the timer
         if checked:
             self.multi_start_button.setText("Stop")
             self.multi_send_timer.start(self.multi_period_ms.value())
@@ -1419,6 +1415,8 @@ class MainWindow(QMainWindow):
         )
 
     def start_bootstrap_update(self):
+        if logic.mstg_tx_blocked(self):
+            return
         hex_file_path, _ = QFileDialog.getOpenFileName(
             self, "Open Hex File", "", "Hex Files (*.hex)"
         )
@@ -1430,6 +1428,8 @@ class MainWindow(QMainWindow):
             self.statemachine_timer.start(10)
 
     def start_normalboot_update(self):
+        if logic.mstg_tx_blocked(self):
+            return
         hex_file_path, _ = QFileDialog.getOpenFileName(
             self, "Open Hex File", "", "Hex Files (*.hex)"
         )
@@ -1446,6 +1446,16 @@ class MainWindow(QMainWindow):
 
     def handle_received_message(self, msg):
         logic.handle_received_message(self, msg)
+
+    # Called back from main_window_logic.select_message.
+    def update_data_display(self):
+        logic.update_data_display(self)
+
+    def update_graph_data_combo(self):
+        logic.update_graph_data_combo(self)
+
+    def update_graph(self):
+        logic.update_graph(self)
 
     def _on_scan_can_bus_clicked(self):
         if getattr(self, "active_tab", "single") == "bcu":
@@ -1545,6 +1555,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         self.time_axis_timer.stop()
         self.send_timer.stop()
+        self.multi_send_timer.stop()
+        self.statemachine_timer.stop()
         if self.state_machine:
             self.state_machine.stop()
         if self.progress_dialog:
@@ -1552,8 +1564,11 @@ class MainWindow(QMainWindow):
         if not self.disconnecting:
             try:
                 logic.disconnect_device(self)
-            except can.CanError:
+            except (can.CanError, OSError):
                 pass
+        # disconnect_device stops it only on its normal path.
+        if self.can_receiver.isRunning():
+            self.can_receiver.stop()
         self.canopen_panel.worker.shutdown()
         if self.progress_thread:
             self.progress_thread.stop()

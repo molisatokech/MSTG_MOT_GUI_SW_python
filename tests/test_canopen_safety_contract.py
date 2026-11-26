@@ -264,7 +264,7 @@ class PanelCallbacksTest(unittest.TestCase):
 
     def test_start_comm_callback_survives_a_dropped_drive(self):
         captured = {}
-        self.panel._run = lambda title, fn, done=None: captured.update(fn=fn, done=done)
+        self.panel._run = lambda title, fn, done=None, always=None: captured.update(fn=fn, done=done)
         self.panel.start_comm()
         fake = types.SimpleNamespace(start_communication=lambda: {"state": "SWITCH ON DISABLED"},
                                      sync_period_s=0.010)

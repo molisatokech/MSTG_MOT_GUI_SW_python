@@ -37,14 +37,7 @@ def parse_dbc_to_dict(dbc_file):
 def connect_device(window):
     device_type = window.device_combo.currentData() or window.device_combo.currentText()
     selected_bitrate = int(window.bitrate_combo.currentText())
-    if (
-        window.pos_checkbox.isChecked()
-        or window.vel_checkbox.isChecked()
-        or window.torq_checkbox.isChecked()
-    ):
-        window.pos_checkbox.setChecked(False)
-        window.vel_checkbox.setChecked(False)
-        window.torq_checkbox.setChecked(False)
+    stop_mstg_periodic(window)
 
     try:
         if window.bus is not None:
@@ -82,15 +75,7 @@ def disconnect_device(window):
     if window.disconnecting:
         return
 
-    if (
-        window.pos_checkbox.isChecked()
-        or window.vel_checkbox.isChecked()
-        or window.torq_checkbox.isChecked()
-    ):
-        window.pos_checkbox.setChecked(False)
-        window.vel_checkbox.setChecked(False)
-        window.torq_checkbox.setChecked(False)
-        pass
+    stop_mstg_periodic(window)
 
     window.disconnecting = True
     try:
@@ -99,11 +84,12 @@ def disconnect_device(window):
         if hasattr(window, "canopen_panel"):
             window.canopen_panel.shutdown()
         window.can_receiver.stop()
-        if window.bus:
-            window.bus.shutdown()
-            window.bus = None  # shutdown 후 window.bus를 None으로 설정
-            # show_message(window, "Disconnected", "CAN device disconnected.")
-    except can.CanError as e:
+        # Drop the reference first: a failing shutdown must not leave a
+        # half-closed bus behind for the senders.
+        bus, window.bus = window.bus, None
+        if bus is not None:
+            bus.shutdown()
+    except (can.CanError, OSError) as e:
         show_message(
             window,
             "Disconnection Error",
@@ -188,6 +174,65 @@ def _mstg_send_failed(window, exc):
                      f"Sending failed and periodic sending was stopped.\nError: {exc}")
 
 
+def bootloader_running(window) -> bool:
+    sm = getattr(window, "state_machine", None)
+    return bool(sm is not None and sm.is_running and sm.state != "COMPLETE")
+
+
+def abort_bootloader(window) -> None:
+    """Stop a running or stuck firmware update state machine."""
+    window.statemachine_timer.stop()
+    sm = getattr(window, "state_machine", None)
+    if sm is not None:
+        sm.stop()
+    window.state_machine = None
+    window.update_in_progress = False
+    window.pause_can_updates = False
+    progress = getattr(window, "progress_thread", None)
+    if progress is not None:
+        progress.stop()
+
+
+def canopen_owns_bus(window) -> bool:
+    """True while the CANopen tab starts or runs SYNC/heartbeat on this bus."""
+    panel = getattr(window, "canopen_panel", None)
+    if getattr(panel, "comm_starting", False):
+        return True
+    drive = getattr(panel, "drive", None)
+    return bool(drive is not None and drive.communication_started)
+
+
+def _notify_blocked(window, title, text):
+    """Non-modal: a modal box here would keep the CANopen stop buttons
+    unreachable until it is closed."""
+    box = QMessageBox(QMessageBox.Information, title, text, QMessageBox.Ok, window)
+    box.setModal(False)
+    box.setAttribute(Qt.WA_DeleteOnClose)
+    box.show()
+
+
+def mstg_tx_blocked(window) -> bool:
+    """Refuse MSTG (DBC) and bootloader frames while CANopen owns the bus.
+
+    Their IDs, (id << 6) | msg, overlap NMT 0x000, SYNC 0x080, the PDOs and
+    the SDO channel of the CANopen node.  Stops the periodic senders; the
+    dialog is shown once per CANopen session, the status bar every time.
+    Never used on the CANopen stop paths.
+    """
+    if not canopen_owns_bus(window):
+        window._mstg_blocked_shown = False
+        return False
+    stop_mstg_periodic(window)
+    text = "CANopen communication is running on this bus: Stop Comm in the CANopen tab first."
+    status_bar = getattr(window, "statusBar", None)
+    if callable(status_bar):
+        status_bar().showMessage("MSTG sending blocked. " + text, 5000)
+    if not getattr(window, "_mstg_blocked_shown", False):
+        window._mstg_blocked_shown = True
+        _notify_blocked(window, "MSTG sending blocked", text)
+    return True
+
+
 def show_message(window, title, message):
     msg_box = QMessageBox()
     msg_box.setIcon(QMessageBox.Information)
@@ -200,6 +245,8 @@ def show_message(window, title, message):
 def scan_can_bus(window):
     if window.bus is None:
         show_message(window, "Error", "CAN bus is not connected.")
+        return
+    if mstg_tx_blocked(window):
         return
 
     window.can_receiver.start_scan()
@@ -256,6 +303,8 @@ def scan_can_bus_bcu(window):
     if window.bus is None:
         show_message(window, "Error", "CAN bus is not connected.")
         return
+    if mstg_tx_blocked(window):
+        return
     if getattr(window, 'db_bcu', None) is None:
         show_message(window, "Error", "DBC not loaded.")
         return
@@ -289,7 +338,7 @@ def finish_scan_bcu(window):
     detected_ids_str = "\n".join(f"ID: {did}" for did in detected_ids)
     show_message(window, "Detected CAN IDs", detected_ids_str)
 
-    if window.bus is None or getattr(window, 'db_bcu', None) is None:
+    if window.bus is None or getattr(window, 'db_bcu', None) is None or mstg_tx_blocked(window):
         return
 
     try:
@@ -375,21 +424,15 @@ def _build_raw_payload(message, message_data):
 
 def send_message(window, message_name):
     if window.bus is None:
-        if (
-            window.pos_checkbox.isChecked()
-            or window.vel_checkbox.isChecked()
-            or window.torq_checkbox.isChecked()
-        ):
-            window.send_timer.stop()
-            window.pos_checkbox.setChecked(False)
-            window.vel_checkbox.setChecked(False)
-            window.torq_checkbox.setChecked(False)
+        stop_mstg_periodic(window)
 
         if not hasattr(window, '_bus_error_shown') or not window._bus_error_shown:
             window._bus_error_shown = True
             show_message(window, 'Error', 'CAN bus is not connected.')
 
         return
+    if mstg_tx_blocked(window):
+        return False
 
     user_id = int(window.id_input.text()) & 0x1F
     message = window.db.get_message_by_name(message_name)
@@ -431,6 +474,8 @@ def control_mode_changed(window):
         or window.vel_checkbox.isChecked()
         or window.torq_checkbox.isChecked()
     ):
+        if mstg_tx_blocked(window):
+            return  # unchecked again; this slot runs once more and stops the timer
         print("send_timer start")
         window.send_timer.start(10)  # 10ms 간격으로 메시지 전송 시작
     else:
@@ -465,7 +510,7 @@ def send_messages_containing(window, keyword):
 
 def send_multi_messages(window):
     db = getattr(window, 'db_main', None)
-    if window.bus is None or db is None:
+    if window.bus is None or db is None or mstg_tx_blocked(window):
         return
     if not hasattr(window, 'multi_slots'):
         return
@@ -522,7 +567,7 @@ def send_multi_messages(window):
 
 def send_common_message_to_ids(window, message_name: str, signal_values: dict, target_ids):
     db = getattr(window, 'db_main', None)
-    if window.bus is None or db is None:
+    if window.bus is None or db is None or mstg_tx_blocked(window):
         return
     if not message_name:
         return
