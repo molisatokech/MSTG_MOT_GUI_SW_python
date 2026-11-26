@@ -694,8 +694,21 @@ class Cia402Drive:
             self.master_heartbeat = None
 
     def _operational(self) -> bool:
-        return (self.communication_started and self.monitor is not None
-                and self.monitor.heartbeat_state == NMT_OPERATIONAL)
+        """OPERATIONAL by a heartbeat that is still current.
+
+        A heartbeat older than the device timeout (lost frames, or a dead
+        receive thread) does not count: the stop commands then take the SDO
+        path instead of an RPDO the drive may no longer act on.
+        """
+        monitor = self.monitor
+        if not (self.communication_started and monitor is not None
+                and monitor.heartbeat_state == NMT_OPERATIONAL):
+            return False
+        last = getattr(monitor, "last_heartbeat_s", None)
+        timeout = self.device_heartbeat_timeout_s
+        if last is None or timeout is None:
+            return last is not None
+        return time.monotonic() - last <= timeout
 
     def _require_operational(self) -> None:
         if not self._operational():
@@ -731,24 +744,36 @@ class Cia402Drive:
                      and abs(self.monitor.velocity_rpm() - target_rpm) <= tolerance_rpm),
             timeout_s, 0.02)
 
-    def _zero_rpdo_command(self) -> None:
-        """Make the cyclic RPDO harmless too, so a later return to OPERATIONAL
-        does not re-enable what an SDO stop just disabled."""
-        self.target_rpm = 0.0
+    def _set_rpdo(self, target_units: int | None = None,
+                  controlword: int | None = None) -> None:
+        """Set RPDO1 fields (sent before the next SYNC); errors ignored."""
         with contextlib.suppress(Exception):
-            self.node.rpdo[1]["Target velocity"].raw = 0
-            self.node.rpdo[1]["Controlword"].raw = 0
+            if target_units is not None:
+                self.node.rpdo[1]["Target velocity"].raw = target_units
+            if controlword is not None:
+                self.node.rpdo[1]["Controlword"].raw = controlword
+
+    # The SDO stop paths also keep the cyclic RPDO in step with the command:
+    # with a stale heartbeat the drive may still be OPERATIONAL and acting on
+    # RPDO1, which would otherwise overwrite the SDO command at the next SYNC
+    # (and a later return to OPERATIONAL must not re-enable it).  The target
+    # goes to zero first and the controlword follows the SDO command, so the
+    # ramp of Servo OFF and the quick-stop deceleration are kept.
 
     def _servo_off_sdo(self) -> str:
-        """Servo OFF without OPERATIONAL (never started, or the drive fell to
-        PRE-OP while enabled): zero target by SDO, wait for the ramp, disable."""
-        self._zero_rpdo_command()
+        """Servo OFF without a current OPERATIONAL heartbeat (never started,
+        fell to PRE-OP, or heartbeat lost): zero target, wait for the ramp,
+        disable."""
+        self.target_rpm = 0.0
+        self._set_rpdo(target_units=0)
         self.node.sdo[0x60FF].raw = 0
         with contextlib.suppress(Exception):
             self.wait_for(lambda: abs(self.read_int(0x606C)) / VELOCITY_UNITS_PER_RPM <= 20.0,
                           10.0, 0.05)
         if self._sdo_state() == "FAULT":
+            self._set_rpdo(controlword=0)
             return "FAULT"
+        self._set_rpdo(controlword=0)
         self.node.sdo[0x6040].raw = 0
         self.wait_for(lambda: self._sdo_state() in ("SWITCH ON DISABLED", "FAULT"), 2.0, 0.05)
         return self._sdo_state()
@@ -768,7 +793,8 @@ class Cia402Drive:
         """Quick stop (RPDO in OP, SDO otherwise)."""
         with self._lock:
             if not self._operational():
-                self._zero_rpdo_command()
+                self.target_rpm = 0.0
+                self._set_rpdo(target_units=0, controlword=0x0002)
                 self.node.sdo[0x6040].raw = 0x0002
                 self.wait_for(lambda: self._sdo_state() in ("SWITCH ON DISABLED", "FAULT"),
                               5.0, 0.05)
@@ -814,6 +840,8 @@ class Cia402Drive:
                     else:
                         result["state"] = "FAULT"
                 else:
+                    self.target_rpm = 0.0
+                    self._set_rpdo(target_units=0, controlword=0)
                     node.sdo[0x60FF].raw = 0
                     node.sdo[0x6040].raw = 0
                     time.sleep(0.2)
@@ -855,4 +883,6 @@ class Cia402Drive:
         return result
 
     def sync_stats(self) -> dict[str, Any] | None:
-        return self.sync_producer.stats() if self.sync_producer else None
+        # One read: stop_communication() clears it from the worker thread.
+        producer = self.sync_producer
+        return producer.stats() if producer is not None else None

@@ -7,13 +7,8 @@ from PyQt5.QtWidgets import (
     QGraphicsSceneMouseEvent,
     QGraphicsScene,
 )
-from PyQt5.QtCore import QTimer, Qt, QEvent, QPoint
-from PyQt5.QtCore import QThread, QMutex, QMutexLocker, pyqtSignal, pyqtSlot
-from PyQt5.QtGui import QWheelEvent, QMouseEvent
-from PyQt5.QtWidgets import QMessageBox, QLineEdit
-from intelhex import IntelHex
-from bootloader_update import StateMachine
 from PyQt5.QtCore import QTimer, Qt
+from PyQt5.QtGui import QMouseEvent
 import re
 import time
 import os
@@ -27,7 +22,6 @@ def parse_dbc_to_dict(dbc_file):
     message_data = {}
 
     for message in db.messages:
-        message_id = message.frame_id
         message_name = message.name
 
         signals = {}
@@ -65,6 +59,7 @@ def connect_device(window):
             slcan_baudrate=slcan_baudrate,
         )
         window.bus = can.Bus(**kwargs)
+        window._send_error_shown = False
         if not window.can_receiver.isRunning():
             window.can_receiver.start()
         if hasattr(window, "canopen_panel"):
@@ -165,6 +160,33 @@ def load_dbc_file(window):
         else:
             window.db_main = None
         show_message(window, 'Error', f'Failed to load DBC file.\nError: {e}')
+
+def stop_mstg_periodic(window):
+    """Stop every periodic MSTG (DBC) sender: Single/BCU control mode and Multi."""
+    for name in ("pos_checkbox", "vel_checkbox", "torq_checkbox"):
+        box = getattr(window, name, None)
+        if box is not None and box.isChecked():
+            box.setChecked(False)
+    for name in ("send_timer", "multi_send_timer"):
+        timer = getattr(window, name, None)
+        if timer is not None:
+            timer.stop()
+    button = getattr(window, "multi_start_button", None)
+    if button is not None and button.isChecked():
+        button.setChecked(False)
+
+
+def _mstg_send_failed(window, exc):
+    """A send to the adapter failed (unplugged, buffer full): stop the
+    periodic senders instead of raising out of a timer slot, which would
+    abort the application.  The dialog is shown once per connection."""
+    stop_mstg_periodic(window)
+    print(f"[TX] send failed, periodic MSTG sending stopped: {exc!r}")
+    if not getattr(window, "_send_error_shown", False):
+        window._send_error_shown = True
+        show_message(window, "CAN send error",
+                     f"Sending failed and periodic sending was stopped.\nError: {exc}")
+
 
 def show_message(window, title, message):
     msg_box = QMessageBox()
@@ -398,6 +420,10 @@ def send_message(window, message_name):
             )
     except (ValueError, KeyError, cantools.database.errors.EncodeError) as e:
         print(f"Failed to send message: {e}")
+    except (can.CanError, OSError) as e:
+        _mstg_send_failed(window, e)
+        return False
+    return True
 
 def control_mode_changed(window):
     if (
@@ -424,15 +450,17 @@ def send_messages(window):
 def send_messages_containing(window, keyword):
     if hasattr(window, "db_filename") and "common" in window.db_filename.lower():
         # DBC 이름에 common 포함 → 전체 메시지
-        for message_name in window.message_data.keys():
+        for message_name in list(window.message_data.keys()):
             if keyword in message_name:
-                send_message(window, message_name)
+                if send_message(window, message_name) is False:
+                    return
     else:
         # ID 기반 필터링
         user_id = int(window.id_input.text()) & 0x1F
-        for message_name in window.message_data.keys():
+        for message_name in list(window.message_data.keys()):
             if keyword in message_name and f"ID{user_id:02d}_" in message_name:
-                send_message(window, message_name)
+                if send_message(window, message_name) is False:
+                    return
 
 
 def send_multi_messages(window):
@@ -488,6 +516,9 @@ def send_multi_messages(window):
         except (ValueError, KeyError, cantools.database.errors.EncodeError) as e:
             if getattr(window, 'debug_output', False):
                 print(f'[TX][MULTI] Failed to send {message_name}: {e}')
+        except (can.CanError, OSError) as e:
+            _mstg_send_failed(window, e)
+            return
 
 def send_common_message_to_ids(window, message_name: str, signal_values: dict, target_ids):
     db = getattr(window, 'db_main', None)
@@ -520,6 +551,9 @@ def send_common_message_to_ids(window, message_name: str, signal_values: dict, t
             if getattr(window, 'debug_output', False):
                 hex_payload = ' '.join(f'{byte:02X}' for byte in msg.data)
                 print(f'[TX][COMMON] id={slot_id} {message.name} (0x{frame_id:03X}) :: {hex_payload} | raw={raw_payload}')
+        except (can.CanError, OSError) as e:
+            _mstg_send_failed(window, e)
+            return
         except Exception as e:
             if getattr(window, 'debug_output', False):
                 print(f'[TX][COMMON] Failed to send id={slot_id} {message_name}: {e}')
@@ -705,11 +739,11 @@ def clear_graph(window):
     for key, plot_item in window.graph_plot_items.items():
         try:
             window.graph_widget.removeItem(plot_item)
-        except:
+        except Exception:
             pass
         try:
             window.right_viewbox.removeItem(plot_item)
-        except:
+        except Exception:
             pass
     window.graph_plot_items.clear()
 

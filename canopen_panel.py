@@ -29,6 +29,10 @@ from canopen_cia402 import (
 
 EDS_NAME = "TRBO_CiA402_Profile_Velocity_Device.eds"
 GRAPH_WINDOW_S = 30.0
+# CiA 402 states with the power stage off: a stop command that ends
+# anywhere else did not stop the drive.
+DISABLED_STATES = frozenset({"SWITCH ON DISABLED", "READY TO SWITCH ON",
+                             "NOT READY TO SWITCH ON"})
 
 
 def default_eds_path() -> str:
@@ -96,6 +100,10 @@ class CanopenPanel(QWidget):
         self.status_timer.timeout.connect(self._refresh_status)
         self.status_timer.start(50)
         self._set_comm_ui(False)
+        receiver = getattr(main_window, "can_receiver", None)
+        if receiver is not None:
+            receiver.receive_error.connect(
+                lambda text: self._log("CAN receive error: %s (heartbeat/TPDO not updating)" % text))
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
@@ -372,9 +380,17 @@ class CanopenPanel(QWidget):
         self._stop_mstg_periodic_senders()
         self._clear_graph()
         self._log("Start communication …")
-        self._run("Start Comm", lambda d: d.start_communication(),
-                  lambda snap: self._log("NMT OPERATIONAL, SYNC %.0f ms, state %s"
-                                         % (self.drive.sync_period_s * 1e3, snap.get("state"))))
+
+        def job(drive):
+            snap = drive.start_communication()
+            # Read here, not in the callback: Disconnect may have dropped
+            # self.drive by the time the callback runs.
+            return snap, drive.sync_period_s
+
+        def started(result):
+            snap, period_s = result
+            self._log("NMT OPERATIONAL, SYNC %.0f ms, state %s" % (period_s * 1e3, snap.get("state")))
+        self._run("Start Comm", job, started)
 
     def stop_comm(self):
         self._log("Stop communication …")
@@ -391,11 +407,24 @@ class CanopenPanel(QWidget):
         self.target_spin.blockSignals(False)
         self._run("Servo ON", lambda d: d.servo_on(), lambda s: self._log("Servo ON: " + s))
 
+    def _report_stop(self, title, state):
+        if state in DISABLED_STATES:
+            self._log("%s: %s" % (title, state))
+            return
+        if state == "FAULT":
+            text = "%s: drive is in FAULT (power stage off); see EMCY, then Fault Reset." % title
+        else:
+            text = "%s: drive did not reach a disabled state (now %s)." % (title, state)
+        self._log("WARNING: " + text)
+        QMessageBox.warning(self, "CANopen: " + title, text)
+
     def servo_off(self):
-        self._run("Servo OFF", lambda d: d.servo_off(), lambda s: self._log("Servo OFF: " + s))
+        self._run("Servo OFF", lambda d: d.servo_off(),
+                  lambda s: self._report_stop("Servo OFF", s))
 
     def quick_stop(self):
-        self._run("Quick Stop", lambda d: d.quick_stop(), lambda s: self._log("Quick stop: " + s))
+        self._run("Quick Stop", lambda d: d.quick_stop(),
+                  lambda s: self._report_stop("Quick stop", s))
 
     def fault_reset(self):
         self._run("Fault Reset", lambda d: d.fault_reset(), lambda s: self._log("Fault reset: " + s))
@@ -549,7 +578,9 @@ class CanopenPanel(QWidget):
         if hb is None:
             lab["nmt"].setText("-")
         else:
-            stale = snap["heartbeatAgeS"] is not None and snap["heartbeatAgeS"] > 1.0
+            # Same limit as Cia402Drive._operational().
+            limit = drive.device_heartbeat_timeout_s or 1.0
+            stale = snap["heartbeatAgeS"] is not None and snap["heartbeatAgeS"] > limit
             lab["nmt"].setText(NMT_NAMES.get(hb, "0x%02X" % hb) + ("  (heartbeat lost)" if stale else ""))
         sw = snap["statusword"]
         # TPDOs stop outside OPERATIONAL: the PDO fields are then the last

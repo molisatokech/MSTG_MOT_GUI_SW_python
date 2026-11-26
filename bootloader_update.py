@@ -4,7 +4,6 @@ from PyQt5.QtCore import QThread, pyqtSignal
 from itertools import islice
 import can
 import time
-import queue
 
 # Response constants
 MSTG_BOOT_RSP_UPDATE_BEGIN = 0x01
@@ -63,6 +62,9 @@ class StateMachine:
         self.response_timer.timeout.connect(self.check_response)
 
         self.can_receiver = window.can_receiver
+        # Queue received frames for get_message() while the update runs,
+        # starting from an empty queue (no backlog from before the update).
+        self.can_receiver.set_capture(True)
 
         # False is Normal Update, True is Bootstrap Update
         self.update_mode = False
@@ -91,6 +93,7 @@ class StateMachine:
 
     def stop(self):
         self.is_running = False
+        self.can_receiver.set_capture(False)
         if self.strap_timer.isActive():
             self.strap_timer.stop()
         if self.response_timer.isActive():
@@ -392,6 +395,7 @@ class StateMachine:
             self.log_debug("StateMachine completed.")
             # 타이머 중지
             self.response_timer.stop()
+            self.can_receiver.set_capture(False)
             self.window.statemachine_timer.stop()
 
     def simulate_response(self):

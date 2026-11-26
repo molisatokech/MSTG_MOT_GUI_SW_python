@@ -11,13 +11,12 @@ from PyQt5.QtWidgets import QMainWindow, QFileDialog, QMessageBox, QLabel
 from PyQt5.QtWidgets import QLineEdit, QPushButton, QVBoxLayout, QHBoxLayout
 from PyQt5.QtWidgets import QGridLayout, QScrollArea, QComboBox, QCheckBox
 from PyQt5.QtWidgets import QListWidget, QListWidgetItem, QGroupBox, QWidget
-from PyQt5.QtWidgets import QProgressDialog, QProgressBar, QSplitter
+from PyQt5.QtWidgets import QProgressDialog, QSplitter
 from PyQt5.QtWidgets import QTabWidget, QSizePolicy, QCompleter
 from PyQt5.QtWidgets import QFormLayout
 from PyQt5.QtWidgets import QSpinBox
 from PyQt5.QtCore import QTimer, Qt
 from can_receiver import CANReceiver
-from main_window_logic import handle_received_message
 from bootloader_update import ProgressThread, StateMachine
 from PyQt5.QtGui import QIcon
 from custom_viewbox import ZoomableViewBox
