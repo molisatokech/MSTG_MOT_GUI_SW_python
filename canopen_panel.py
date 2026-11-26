@@ -92,6 +92,7 @@ class CanopenPanel(QWidget):
         # PRE-OP setup already talks SDO before communication_started is set,
         # so the MSTG/bootloader guard must hold the bus from here.
         self.comm_starting = False
+        self._sync_failure_handled = False
         self.worker = _Worker()
         self.od = None
         self._emcy_shown = 0
@@ -339,10 +340,10 @@ class CanopenPanel(QWidget):
         def callback(result, error):
             if always is not None:
                 always()
-            if error and "No SDO response" in error:
-                error += ("\n\nA node in NMT STOPPED does not answer SDO: "
-                          "press NMT Pre-Op (or Read Identity) first.")
             if error:
+                if "No SDO response" in error:
+                    error += ("\n\nA node in NMT STOPPED does not answer SDO: "
+                              "press NMT Pre-Op (or Read Identity) first.")
                 self._log("%s failed: %s" % (title, error))
                 QMessageBox.warning(self, "CANopen: " + title, error)
             elif done is not None:
@@ -421,7 +422,20 @@ class CanopenPanel(QWidget):
     def _comm_start_finished(self):
         self.comm_starting = False
 
+    def _hold_motion(self, interrupt=False):
+        """In the GUI thread, before the stop job is queued: no new target
+        from now on and, for Quick Stop, cut the running ramp wait short."""
+        self.target_spin.blockSignals(True)
+        self.target_spin.setValue(0.0)
+        self.target_spin.blockSignals(False)
+        drive = self.drive
+        if drive is not None:
+            drive.inhibit_motion()
+            if interrupt:
+                drive.interrupt()
+
     def stop_comm(self):
+        self._hold_motion()
         self._log("Stop communication …")
         self._run("Stop Comm", lambda d: d.stop_communication(),
                   lambda r: self._log("Stopped: %s" % r))
@@ -440,6 +454,10 @@ class CanopenPanel(QWidget):
         if state in DISABLED_STATES:
             self._log("%s: %s" % (title, state))
             return
+        if state == "NMT STOPPED":
+            # Typically right after Stop Comm, which disabled the drive first.
+            self._log("%s: node is in NMT STOPPED and accepts no command" % title)
+            return
         if state == "FAULT":
             text = "%s: drive is in FAULT (power stage off); see EMCY, then Fault Reset." % title
         else:
@@ -448,10 +466,12 @@ class CanopenPanel(QWidget):
         QMessageBox.warning(self, "CANopen: " + title, text)
 
     def servo_off(self):
+        self._hold_motion()
         self._run("Servo OFF", lambda d: d.servo_off(),
                   lambda s: self._report_stop("Servo OFF", s))
 
     def quick_stop(self):
+        self._hold_motion(interrupt=True)
         self._run("Quick Stop", lambda d: d.quick_stop(),
                   lambda s: self._report_stop("Quick stop", s))
 
@@ -617,6 +637,7 @@ class CanopenPanel(QWidget):
             sync["sent"], sync["minGapMs"], sync["maxGapMs"],
             ("  ERROR " + sync["error"]) if sync["error"] else ""))
         lab["pdo"].setText(", ".join("0x%03X:%d" % kv for kv in sorted(snap["pdoCounts"].items())))
+        self._check_sync_failure(drive, sync)
 
         for event in drive.monitor.emcy_since(self._emcy_shown):
             self._emcy_shown += 1
@@ -638,14 +659,34 @@ class CanopenPanel(QWidget):
                 self.target_curve.setData(list(self._t), list(self._target))
 
     # ------------------------------------------------------------ shutdown
+    def _check_sync_failure(self, drive, sync):
+        """The SYNC thread ends on a send error and the drive then stops on
+        its own; take the master down cleanly too (once), instead of leaving
+        the heartbeat running with only a label showing the error."""
+        if not (drive.communication_started and sync and sync["error"]):
+            self._sync_failure_handled = False
+            return
+        if self._sync_failure_handled:
+            return
+        self._sync_failure_handled = True
+        self._log("WARNING: SYNC stopped (%s); the drive stops on its own. "
+                  "Stopping communication." % sync["error"])
+        self.stop_comm()
+
     def shutdown(self):
         """Safe stop and detach before the CAN device is closed (blocking).
 
         The network stays attached to the receive thread until close() has
-        finished: the stop sequence needs the heartbeat and TPDO feedback."""
+        finished: the stop sequence needs the heartbeat and TPDO feedback.
+        A command already running (e.g. a Servo OFF ramp wait) is turned
+        into a quick stop so close() is not queued behind it; with nothing
+        running, close() ramps down as usual."""
         self.status_timer.stop()
         drive = self.drive
         if drive is not None:
+            drive.inhibit_motion()
+            if self.worker.busy:
+                drive.interrupt()
             future = self.worker.submit(lambda: drive.close())
             try:
                 future.result(timeout=SHUTDOWN_TIMEOUT_S)

@@ -53,6 +53,11 @@ NMT_NAMES = {0x00: "BOOTUP", 0x04: "STOPPED", 0x05: "OPERATIONAL",
 _NO_RETRY_WRITE = frozenset({0x1010, 0x1011, 0x6040})
 
 
+class OperationInterrupted(RuntimeError):
+    """A ramp wait was cut short by interrupt(); caught inside the drive,
+    which then quick-stops on the spot."""
+
+
 def write_retry_safe(index: int) -> bool:
     """True when writing ``index`` twice has the same effect as once."""
     return index not in _NO_RETRY_WRITE and not 0x2000 <= index <= 0x5FFF
@@ -496,6 +501,19 @@ class Cia402Drive:
         self._pdo_setup_done = False
         self._timer = None
         self._lock = threading.RLock()
+        # Commands run one at a time under _lock.  interrupt() (any thread)
+        # asks for a quick stop now: the ramp wait of a running or queued
+        # Servo OFF / Stop Comm ends in an inline quick stop instead of
+        # waiting up to 10 s.  The request stays pending until a quick stop
+        # has run (inline or the queued Quick Stop), so it cannot be lost.
+        self._quick_stop_requested = threading.Event()
+        # Non-zero targets only between a successful Servo ON and the next
+        # stop command.  inhibit_motion() (any thread) withdraws it and bumps
+        # a generation, so a Servo ON finishing afterwards cannot re-allow
+        # motion; the check and the RPDO write share _motion_lock.
+        self._motion_lock = threading.Lock()
+        self._motion_allowed = False
+        self._motion_generation = 0
 
     # ---- SDO -------------------------------------------------------------
     def _variable(self, index: int, subindex: int = 0):
@@ -567,6 +585,11 @@ class Cia402Drive:
         """Raw NMT command; refused while this master drives the axis."""
         if self.communication_started and state != "PRE-OPERATIONAL":
             raise RuntimeError("stop communication first")
+        monitor = self.monitor
+        if monitor is not None:
+            # The last heartbeat no longer tells the NMT state.
+            with monitor.lock:
+                monitor.heartbeat_state = None
         if state == "RESET":
             self.node.nmt.send_command(0x81)
         elif state == "RESET COMMUNICATION":
@@ -622,6 +645,7 @@ class Cia402Drive:
         ``recover_fault`` (an explicit Fault Reset by the user).
         """
         with self._lock:
+            self.inhibit_motion()
             if self.communication_started:
                 return self.monitor.snapshot()
             node, network = self.node, self.network
@@ -709,6 +733,11 @@ class Cia402Drive:
         if not (self.communication_started and monitor is not None
                 and monitor.heartbeat_state == NMT_OPERATIONAL):
             return False
+        # Synchronous RPDO1 takes effect only at a SYNC: with the SYNC thread
+        # dead an RPDO command would never be applied, so use SDO.
+        producer = self.sync_producer
+        if producer is not None and producer.error is not None:
+            return False
         last = getattr(monitor, "last_heartbeat_s", None)
         timeout = self.device_heartbeat_timeout_s
         if last is None or timeout is None:
@@ -723,31 +752,68 @@ class Cia402Drive:
         self.node.state = state
         return self.node.state
 
+    # ---- interruption -----------------------------------------------------
+    def interrupt(self) -> None:
+        """Request a quick stop now (thread-safe, does not block)."""
+        self._quick_stop_requested.set()
+
+    def inhibit_motion(self) -> int:
+        """Refuse non-zero targets until the next Servo ON (thread-safe)."""
+        with self._motion_lock:
+            self._motion_allowed = False
+            self._motion_generation += 1
+            return self._motion_generation
+
+    def _wait_interruptible(self, predicate: Callable[[], bool], timeout_s: float,
+                            period_s: float) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if self._quick_stop_requested.is_set():
+                raise OperationInterrupted("quick stop requested")
+            if predicate():
+                return True
+            self._quick_stop_requested.wait(period_s)
+        return False
+
     # ---- drive commands ---------------------------------------------------
     def servo_on(self) -> str:
         with self._lock:
+            generation = self.inhibit_motion()
+            # A Servo ON is a fresh request: an old unconsumed quick-stop
+            # request (whose Quick Stop never ran) must not stop it later.
+            self._quick_stop_requested.clear()
             self._require_operational()
             self.set_velocity_rpm(0.0)
             for state in ("READY TO SWITCH ON", "SWITCHED ON", "OPERATION ENABLED"):
                 reached = self._request_state(state)
                 if reached != state:
                     raise RuntimeError("state %s requested, %s reached" % (state, reached))
+            with self._motion_lock:
+                # Not if a stop was clicked while this Servo ON ran.
+                if self._motion_generation == generation:
+                    self._motion_allowed = True
             return reached
 
     def set_velocity_rpm(self, rpm: float) -> float:
         """Target velocity through RPDO1 (committed at the next SYNC)."""
         if not math.isfinite(rpm) or abs(rpm) > self.max_rpm:
             raise ValueError("|target| must be <= %.0f rpm" % self.max_rpm)
-        self._require_operational()
-        self.node.rpdo[1]["Target velocity"].raw = int(round(rpm * VELOCITY_UNITS_PER_RPM))
-        self.target_rpm = float(rpm)
-        return self.target_rpm
+        with self._motion_lock:
+            if rpm != 0.0 and not self._motion_allowed:
+                raise RuntimeError("Servo ON first (a stop command is active)")
+            self._require_operational()
+            self.node.rpdo[1]["Target velocity"].raw = int(round(rpm * VELOCITY_UNITS_PER_RPM))
+            self.target_rpm = float(rpm)
+            return self.target_rpm
 
-    def wait_speed(self, target_rpm: float, tolerance_rpm: float, timeout_s: float) -> bool:
-        return self.wait_for(
-            lambda: (self.monitor.velocity_rpm() is not None
-                     and abs(self.monitor.velocity_rpm() - target_rpm) <= tolerance_rpm),
-            timeout_s, 0.02)
+    def wait_speed(self, target_rpm: float, tolerance_rpm: float, timeout_s: float,
+                   interruptible: bool = False) -> bool:
+        def reached():
+            actual = self.monitor.velocity_rpm()
+            return actual is not None and abs(actual - target_rpm) <= tolerance_rpm
+        if interruptible:
+            return self._wait_interruptible(reached, timeout_s, 0.02)
+        return self.wait_for(reached, timeout_s, 0.02)
 
     def _set_rpdo(self, target_units: int | None = None,
                   controlword: int | None = None) -> None:
@@ -772,9 +838,14 @@ class Cia402Drive:
         self.target_rpm = 0.0
         self._set_rpdo(target_units=0)
         self.node.sdo[0x60FF].raw = 0
-        with contextlib.suppress(Exception):
-            self.wait_for(lambda: abs(self.read_int(0x606C)) / VELOCITY_UNITS_PER_RPM
-                          <= STANDSTILL_RPM, SERVO_OFF_RAMP_TIMEOUT_S, 0.05)
+        try:
+            self._wait_interruptible(
+                lambda: abs(self.read_int(0x606C)) / VELOCITY_UNITS_PER_RPM <= STANDSTILL_RPM,
+                SERVO_OFF_RAMP_TIMEOUT_S, 0.05)
+        except OperationInterrupted:
+            return self._quick_stop_now()
+        except Exception:
+            pass   # velocity unreadable: disable without waiting, as before
         if self._sdo_state() == "FAULT":
             self._set_rpdo(controlword=0)
             return "FAULT"
@@ -784,31 +855,67 @@ class Cia402Drive:
         return self._sdo_state()
 
     def servo_off(self) -> str:
-        """Ramp to zero, then SWITCH ON DISABLED (RPDO in OP, SDO otherwise)."""
+        """Ramp to zero, then SWITCH ON DISABLED (RPDO in OP, SDO otherwise).
+
+        interrupt() during the ramp wait ends it in a quick stop (same path
+        choice as quick_stop), so the drive is disabled either way."""
         with self._lock:
+            self.inhibit_motion()
             if not self._operational():
                 return self._servo_off_sdo()
             self.set_velocity_rpm(0.0)
-            self.wait_speed(0.0, STANDSTILL_RPM, SERVO_OFF_RAMP_TIMEOUT_S)
+            try:
+                self.wait_speed(0.0, STANDSTILL_RPM, SERVO_OFF_RAMP_TIMEOUT_S, interruptible=True)
+            except OperationInterrupted:
+                return self._quick_stop_now()
             if self.node.state == "FAULT":
                 return "FAULT"
             return self._request_state("SWITCH ON DISABLED")
 
+    def _quick_stop_rpdo(self) -> str:
+        self.node.controlword = 0x0002
+        self.wait_for(lambda: self.node.state in ("SWITCH ON DISABLED", "FAULT"), 5.0)
+        self.target_rpm = 0.0
+        self.node.rpdo[1]["Target velocity"].raw = 0
+        return self.node.state
+
+    def _stopped_and_disabled(self) -> bool:
+        """A current heartbeat says NMT STOPPED (no SDO/PDO accepted) and the
+        last statusword seen says the power stage is off.  Anything less
+        certain (NMT-stopped while enabled, a disable that failed) keeps the
+        SDO quick stop, whose failure the user then sees."""
+        monitor = self.monitor
+        if monitor is None or monitor.heartbeat_state != NMT_STOPPED:
+            return False
+        last = getattr(monitor, "last_heartbeat_s", None)
+        timeout = self.device_heartbeat_timeout_s or 1.0
+        if last is None or time.monotonic() - last > timeout:
+            return False
+        statusword = getattr(monitor, "statusword", None)
+        return statusword is not None and statusword_state(statusword) in (
+            "SWITCH ON DISABLED", "READY TO SWITCH ON", "NOT READY TO SWITCH ON", "FAULT")
+
+    def _quick_stop_now(self) -> str:
+        """Quick stop by RPDO in OP, by SDO otherwise; spends the request."""
+        self._quick_stop_requested.clear()
+        self.inhibit_motion()
+        if self._operational():
+            return self._quick_stop_rpdo()
+        if not self.communication_started and self._stopped_and_disabled():
+            # After Stop Comm: disabled before NMT STOPPED, and a STOPPED
+            # node answers no SDO.  Report instead of a 2 s SDO timeout.
+            return "NMT STOPPED"
+        self.target_rpm = 0.0
+        self._set_rpdo(target_units=0, controlword=0x0002)
+        self.node.sdo[0x6040].raw = 0x0002
+        self.wait_for(lambda: self._sdo_state() in ("SWITCH ON DISABLED", "FAULT"),
+                      5.0, 0.05)
+        return self._sdo_state()
+
     def quick_stop(self) -> str:
         """Quick stop (RPDO in OP, SDO otherwise)."""
         with self._lock:
-            if not self._operational():
-                self.target_rpm = 0.0
-                self._set_rpdo(target_units=0, controlword=0x0002)
-                self.node.sdo[0x6040].raw = 0x0002
-                self.wait_for(lambda: self._sdo_state() in ("SWITCH ON DISABLED", "FAULT"),
-                              5.0, 0.05)
-                return self._sdo_state()
-            self.node.controlword = 0x0002
-            self.wait_for(lambda: self.node.state in ("SWITCH ON DISABLED", "FAULT"), 5.0)
-            self.target_rpm = 0.0
-            self.node.rpdo[1]["Target velocity"].raw = 0
-            return self.node.state
+            return self._quick_stop_now()
 
     def _fault_reset_sdo(self) -> str:
         self.node.sdo[0x6040].raw = 0x0080
@@ -821,6 +928,7 @@ class Cia402Drive:
     def fault_reset(self) -> str:
         """Single-shot fault reset edge (RPDO in OP, SDO otherwise)."""
         with self._lock:
+            self.inhibit_motion()
             if self._operational():
                 self.node.rpdo[1]["Target velocity"].raw = 0
                 self.target_rpm = 0.0
@@ -832,15 +940,27 @@ class Cia402Drive:
             return self._fault_reset_sdo()
 
     def stop_communication(self) -> dict[str, Any]:
-        """Zero speed, disable, NMT STOPPED, then withdraw SYNC/heartbeat."""
+        """Zero speed, disable, NMT STOPPED, then withdraw SYNC/heartbeat.
+
+        interrupt() during the ramp wait turns it into a quick stop; the rest
+        of the sequence runs as usual."""
         with self._lock:
+            self.inhibit_motion()
             result: dict[str, Any] = {}
+            if not (self.communication_started or self._rpdo_started):
+                # Already stopped (e.g. the automatic Stop Comm after a SYNC
+                # failure and the user's click): a STOPPED node answers no SDO.
+                result["state"] = "already stopped"
+                return result
             node = self.node
             try:
                 if self._rpdo_started and self._operational():
                     self.set_velocity_rpm(0.0)
-                    result["stopped"] = self.wait_speed(0.0, STANDSTILL_RPM,
-                                                        STOP_COMM_RAMP_TIMEOUT_S)
+                    try:
+                        result["stopped"] = self.wait_speed(
+                            0.0, STANDSTILL_RPM, STOP_COMM_RAMP_TIMEOUT_S, interruptible=True)
+                    except OperationInterrupted:
+                        result["quickStop"] = self._quick_stop_now()
                     if node.state != "FAULT":
                         result["state"] = self._request_state("SWITCH ON DISABLED")
                     else:
@@ -878,7 +998,10 @@ class Cia402Drive:
 
     def close(self) -> dict[str, Any]:
         """Safe stop if needed, then detach from the bus (the bus stays open)."""
-        result = self.stop_communication() if self.communication_started else {}
+        # _rpdo_started too: start_communication can fail between starting
+        # the heartbeat/SYNC and setting communication_started.
+        result = (self.stop_communication()
+                  if self.communication_started or self._rpdo_started else {})
         if self.monitor is not None:
             self.monitor.close()
         with contextlib.suppress(Exception):

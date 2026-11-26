@@ -47,7 +47,8 @@ class GuardTest(unittest.TestCase):
         self.closed_drives = []
         self.w.canopen_panel.drive = types.SimpleNamespace(
             communication_started=True,
-            close=lambda: self.closed_drives.append(True) or {})
+            close=lambda: self.closed_drives.append(True) or {},
+            inhibit_motion=lambda: None, interrupt=lambda: None)
 
     def tearDown(self):
         logic.show_message = self._show
